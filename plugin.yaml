@@ -6,3 +6,9 @@ description: >
   systemd user unit so gateway restarts can't kill it; a completion notice re-enters the
   chat. freehand_status / freehand_result / freehand_stop inspect and control jobs.
 author: Totoro (Hermes Agent)
+homepage: https://github.com/Brenttime/hermes-freehand
+provides_tools:
+  - freehand_run
+  - freehand_status
+  - freehand_result
+  - freehand_stop

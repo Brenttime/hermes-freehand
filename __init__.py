@@ -154,7 +154,7 @@ RUN_SCHEMA = {
             "task": {"type": "string", "description": "Full, self-contained task for the coding agent."},
             "workdir": {"type": "string", "description": "Absolute path of the project (git repo/worktree)."},
             "model": {"type": "string", "description": "Override model id (only if the user named one)."},
-            "provider": {"type": "string", "description": "Override: 'github-copilot', 'openai-chat', or 'freehand-default' (Sparky Qwen)."},
+            "provider": {"type": "string", "description": "Override: 'github-copilot', 'openai-chat', or or 'freehand-default' (whatever ~/.freehand/config.json sets)."},
             "effort": {"type": "string", "enum": sorted(EFFORTS), "description": "Override reasoning effort."},
             "max_resumes": {"type": "integer", "description": "Auto-resumes after Freehand's 1000-turn cap (default 20)."},
         },
@@ -180,7 +180,7 @@ def handle_run(args: dict, task_id: str | None = None, session_id: str | None = 
             parent_agent = None
     if parent_agent is None and not (args.get("model") or args.get("provider")):
         return _err("can't see the calling agent's model; pass model/provider explicitly "
-                    "(or provider='freehand-default' for Sparky Qwen)")
+                    "(or provider='freehand-default' for Freehand's own config)")
     try:
         fargs, env, desc = model_args(parent_agent, args.get("model"), args.get("provider"), args.get("effort"))
     except ValueError as e:
@@ -205,12 +205,14 @@ def handle_run(args: dict, task_id: str | None = None, session_id: str | None = 
            f"--property=KillMode=mixed bash {HERE / 'runner.sh'} {j}")
     launched = False
     try:
-        from tools.terminal_tool import terminal_tool
-        r = json.loads(terminal_tool(cmd, background=True, notify_on_complete=True, persist_on_release=True,
-                                     force=True, task_id=task_id, session_id=session_id, workdir=wd,
-                                     _host_local=True))
-        launched = not r.get("error")
-        launch_note = r.get("error") or "completion notice will arrive in chat"
+        if _CTX is None:
+            raise RuntimeError("plugin context not registered")
+        r = json.loads(_CTX.dispatch_tool(
+            "terminal", {"command": cmd, "background": True, "notify": True, "persist_on_release": True,
+                         "workdir": wd, "timeout": 30},
+            task_id=task_id, session_id=session_id))
+        launched = bool(r.get("session_id")) and not r.get("error")
+        launch_note = "completion notice will arrive in chat" if launched else f"terminal launch refused: {r.get('error') or r}"
     except Exception as e:  # noqa: BLE001
         launch_note = f"notify wiring failed ({e}); started without chat notice"
     if not launched:
@@ -303,7 +305,12 @@ def _available() -> bool:
                 and shutil.which("systemd-run"))
 
 
+_CTX = None
+
+
 def register(ctx) -> None:
+    global _CTX
+    _CTX = ctx
     for schema, fn in ((RUN_SCHEMA, handle_run), (STATUS_SCHEMA, handle_status),
                        (RESULT_SCHEMA, handle_result), (STOP_SCHEMA, handle_stop)):
         ctx.register_tool(name=schema["name"], toolset="freehand", schema=schema, handler=fn,
