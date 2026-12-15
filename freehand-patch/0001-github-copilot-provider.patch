@@ -1,0 +1,695 @@
+From 38ea459f9619edda8d8414583a5fd1331eae312b Mon Sep 17 00:00:00 2001
+From: Brenttime <Brenttime@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:14:00 -0500
+Subject: [PATCH] Add github-copilot provider: direct Copilot API without the
+ SDK
+
+Token from COPILOT_GITHUB_TOKEN/GH_TOKEN/GITHUB_TOKEN/gh, exchanged for a Copilot
+token (cached, raw-token fallback). Copilot headers on every call. Routes each
+model to Responses or Chat via /models supported_endpoints (name fallback),
+reusing the existing providers. Lists models, wires CLI/status/connections/docs.
+---
+ docs/copilot.md                    |  25 ++++
+ src/freehand/cli.py                |  16 +++
+ src/freehand/connections.py        |   4 +
+ src/freehand/runtime/agent.py      |   7 +-
+ src/freehand/runtime/compaction.py |   8 +-
+ src/freehand/runtime/providers.py  | 209 ++++++++++++++++++++++++++++-
+ src/freehand/session.py            |   7 +-
+ src/freehand/ui.py                 |   8 +-
+ src/freehand/workbench.py          |   2 +-
+ tests/test_github_copilot.py       | 197 +++++++++++++++++++++++++++
+ 10 files changed, 469 insertions(+), 14 deletions(-)
+ create mode 100644 tests/test_github_copilot.py
+
+diff --git a/docs/copilot.md b/docs/copilot.md
+index 1159513..c2ec9f0 100644
+--- a/docs/copilot.md
++++ b/docs/copilot.md
+@@ -132,3 +132,28 @@ Official references: [SDK](https://github.com/github/copilot-sdk),
+ [OAuth setup](https://docs.github.com/en/copilot/how-tos/copilot-sdk/setup/github-oauth),
+ [agent loop](https://github.com/github/copilot-sdk/blob/main/docs/features/agent-loop.md),
+ [pricing](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing).
++
++## Direct API provider (github-copilot)
++
++`--provider github-copilot` talks to the GitHub Copilot API (`https://api.githubcopilot.com`) directly, with no
++Copilot SDK. Use it when the SDK path answers 403 "managed settings or unresolved policy" but direct API calls are
++allowed. The `copilot` (SDK) provider is unchanged.
++
++```sh
++freehand --provider github-copilot --model gpt-5-mini
++freehand models --provider github-copilot
++```
++
++- **Token.** The first one found of `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`. It is
++  exchanged at `https://api.github.com/copilot_internal/v2/token` for a short-lived Copilot token, which is kept in
++  memory until 60 s before it expires; if the exchange fails, the GitHub token itself is the bearer. No device
++  sign-in, and tokens are never logged or saved.
++- **Routing.** `GET /models` is read once per process. A model whose `supported_endpoints` includes `/responses` uses
++  the Responses API, otherwise `/chat/completions`. Without the catalog: `gpt-5*`, `gpt-6*`, `*codex*` and `*astra*`
++  go to Responses and everything else (Claude, Gemini, ...) to Chat Completions.
++- **Transcript.** `transcript.json` stays in Chat Completions format whichever API a model uses, so `/model` can
++  switch between any Copilot models mid-session. For Responses models the raw output (including encrypted reasoning)
++  is kept on the assistant message as `responses_output` and sent back on the next call.
++- **Models.** `freehand models` and the model picker list the catalog's chat models, leaving out
++  `model_picker_enabled: false` entries and embeddings.
++- Reasoning effort is sent as the Responses or Chat path already sends it.
+diff --git a/src/freehand/cli.py b/src/freehand/cli.py
+index c172b07..dc7305c 100644
+--- a/src/freehand/cli.py
++++ b/src/freehand/cli.py
+@@ -356,6 +356,8 @@ def cmd_status(args: argparse.Namespace) -> int:
+     copilot_ready = copilot.ready()
+     if copilot_ready:
+         print("GitHub Copilot: configured (official runtime verifies credentials when used).")
++    if providers.github_token():
++        print("GitHub token for github-copilot: found (COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN or gh).")
+     settings = session.load_settings()
+     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
+           + (" (through the gateway in config.json)" if session.gateway() else ""))
+@@ -390,6 +392,20 @@ def cmd_models(args: argparse.Namespace) -> int:
+         for model in result["models"]:
+             print(model["slug"])
+         return 0
++    if name == providers.GITHUB_COPILOT:
++        try:
++            token = providers.copilot_token()
++            if not token:
++                print(session.credentials_problem({"provider": name}), file=sys.stderr)
++                return 1
++            mine = settings.get("provider") == name and settings.get("api_base")
++            catalog = providers.copilot_catalog(token, str(mine or providers.COPILOT_API))
++        except Exception as exc:  # noqa: BLE001
++            print(f"Could not list GitHub Copilot models: {connections.discovery_error(exc)[1]}", file=sys.stderr)
++            return 1
++        for m in providers.copilot_model_list(catalog):
++            print(m["slug"] if m["name"] == m["slug"] else f"{m['slug']}  ({m['name']})")
++        return 0
+     prov = providers.get(name)
+     mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
+     base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
+diff --git a/src/freehand/connections.py b/src/freehand/connections.py
+index 5d71184..cd928a4 100644
+--- a/src/freehand/connections.py
++++ b/src/freehand/connections.py
+@@ -95,6 +95,10 @@ def credential(config: dict) -> dict:
+         from freehand.runtime import copilot
+         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",
+                 "ready": copilot.ready(), "saved": False}
++    if prov.name == providers.GITHUB_COPILOT:
++        ready = providers.github_token() is not None
++        return {"source": "environment" if ready else "", "variable": "COPILOT_GITHUB_TOKEN", "ready": ready,
++                "saved": False}
+     mode = config.get("auth") or "auto"
+     if mode == "google":                                    # Vertex AI: the Google Cloud sign-in, never a saved key
+         ready = auth.google_problem() is None
+diff --git a/src/freehand/runtime/agent.py b/src/freehand/runtime/agent.py
+index 89e4901..ad3ad64 100755
+--- a/src/freehand/runtime/agent.py
++++ b/src/freehand/runtime/agent.py
+@@ -230,7 +230,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
+     "_doc": {
+         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
+         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
+-        "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
++        "provider": "openai-responses | anthropic | openai-chat | copilot | github-copilot: the API, and the native format of transcript.json",
+         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
+         "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
+                 "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
+@@ -1103,6 +1103,8 @@ class Agent:
+         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+         if self.provider.name == _providers.COPILOT:
+             return None, "copilot"
++        if self.provider.name == _providers.GITHUB_COPILOT:
++            return _providers.copilot_token(force_refresh), "copilot"
+         mode = str(self.cfg.get("auth") or "auto")
+         if mode == "google":
+             return _auth.google_token(force_refresh), "google"
+@@ -1229,6 +1231,9 @@ class Agent:
+         status = exc.status
+         if status == 0:
+             return f"No answer from {host}{retried}: {detail}"
++        if status == 401 and self.provider.name == _providers.GITHUB_COPILOT:
++            return (f"GitHub Copilot did not accept the GitHub token (HTTP 401): {detail} Set COPILOT_GITHUB_TOKEN, "
++                    "GH_TOKEN or GITHUB_TOKEN, or sign in with `gh auth login`.")
+         if status == 401 and self.provider.name == _providers.COPILOT:
+             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
+         if status == 401:
+diff --git a/src/freehand/runtime/compaction.py b/src/freehand/runtime/compaction.py
+index b43310e..afb6633 100644
+--- a/src/freehand/runtime/compaction.py
++++ b/src/freehand/runtime/compaction.py
+@@ -209,12 +209,12 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
+ 
+ def serialize(items: list[dict[str, Any]], provider: Any) -> str:
+     # Conversion is only for the summary prompt. Never round-trip the retained native messages.
+-    if provider.name == "openai-chat":
++    if provider.name in ("openai-chat", "copilot", "github-copilot"):
+         try:
+-            from .providers import chat_to_responses
++            from .providers import convert
+         except ImportError:
+-            from providers import chat_to_responses
+-        items = chat_to_responses(items)
++            from providers import convert
++        items = convert(items, provider.name, "openai-responses") or items
+     elif provider.name == "anthropic":
+         try:
+             from .providers import to_responses
+diff --git a/src/freehand/runtime/providers.py b/src/freehand/runtime/providers.py
+index 14fbf3c..4d6ef40 100644
+--- a/src/freehand/runtime/providers.py
++++ b/src/freehand/runtime/providers.py
+@@ -48,6 +48,7 @@ except ImportError:                    # run as a script (container mode)
+     from calltrace import mark_cache_points  # noqa: E402
+ 
+ COPILOT = "copilot"
++GITHUB_COPILOT = "github-copilot"
+ RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
+ 
+ 
+@@ -209,6 +210,7 @@ class Responses:
+     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
+ 
+     name = RESPONSES
++    extra_headers: dict[str, str] = {}     # sent with every request (GitHubCopilot sets its own)
+     api_base = "https://api.openai.com/v1"
+     api_key_env = "OPENAI_API_KEY"
+     image_part = "an input_image part"
+@@ -328,7 +330,7 @@ class Responses:
+     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+         cfg = agent.cfg
+         body = self.body(agent, kind == "chatgpt")
+-        headers = {"Content-Type": "application/json"}
++        headers = {"Content-Type": "application/json", **self.extra_headers}
+         if token:
+             headers["Authorization"] = f"Bearer {token}"
+         if cfg.get("prompt_cache_key", True):
+@@ -870,6 +872,7 @@ class Chat:
+     is the `messages` list without the system message, which comes from prompt.md."""
+ 
+     name = CHAT
++    extra_headers: dict[str, str] = {}     # sent with every request (GitHubCopilot sets its own)
+     api_base = ""                 # no default: set api_base for the service you use
+     api_key_env = "OPENAI_API_KEY"
+     image_part = "an image_url part"
+@@ -1038,7 +1041,7 @@ class Chat:
+         if not agent.cfg.get("api_base"):
+             raise HTTPStatusError(400, json.dumps({"error": {"message": "openai-chat needs api_base, e.g. "
+                                                              "https://openrouter.ai/api/v1"}}))
+-        headers = {"Content-Type": "application/json"}
++        headers = {"Content-Type": "application/json", **self.extra_headers}
+         if token:
+             headers["Authorization"] = f"Bearer {token}"
+         if "openrouter.ai" in (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower():
+@@ -1677,11 +1680,203 @@ class Copilot(Chat):
+             agent._resp = None
+ 
+ 
+-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot}
++# ---- GitHub Copilot over its HTTP API (no SDK): Chat-shaped transcript, Responses or Chat per model -------------- #
++COPILOT_API = "https://api.githubcopilot.com"
++COPILOT_TOKEN_URL = "https://api.github.com/copilot_internal/v2/token"
++COPILOT_EDITOR = "vscode/1.104.1"
++_copilot_lock = threading.Lock()
++_copilot_token: dict[str, Any] = {}          # {"raw", "token", "expires_at"}: the exchanged token, in memory only
++_copilot_models: dict[str, list[dict[str, Any]]] = {}   # api_base -> /models data, fetched once per process
++
++
++def github_token() -> str | None:
++    """The person's GitHub token: COPILOT_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN, then `gh auth token`."""
++    for name in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
++        if os.environ.get(name, "").strip():
++            return os.environ[name].strip()
++    import subprocess
++    try:
++        out = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10)
++    except (OSError, subprocess.SubprocessError):
++        return None
++    return (out.stdout.strip() or None) if out.returncode == 0 else None
++
++
++def copilot_token(force_refresh: bool = False) -> str | None:
++    """The bearer for api.githubcopilot.com: the exchanged Copilot token (cached in memory until 60 s before it
++    expires), or the raw GitHub token when the exchange fails (gho_ tokens work directly). Never logged."""
++    raw = github_token()
++    if not raw:
++        return None
++    with _copilot_lock:
++        hit = _copilot_token
++        if not force_refresh and hit.get("raw") == raw and time.time() < float(hit.get("expires_at") or 0) - 60:
++            return str(hit["token"])
++        url = os.environ.get("FREEHAND_COPILOT_TOKEN_URL") or COPILOT_TOKEN_URL     # tests point it elsewhere
++        req = urllib.request.Request(url, headers={
++            "Authorization": f"token {raw}", "Accept": "application/json", "Editor-Version": COPILOT_EDITOR})
++        try:
++            with urllib.request.urlopen(req, timeout=15) as resp:
++                data = json.loads(resp.read().decode("utf-8"))
++            token, expires = data.get("token"), float(data.get("expires_at") or 0)
++        except Exception:  # noqa: BLE001  (no exchange for this token: the raw token is the bearer)
++            token, expires = None, 0.0
++        if not token:
++            _copilot_token.clear()
++            return raw
++        _copilot_token.clear()
++        _copilot_token.update(raw=raw, token=token, expires_at=expires)
++        return str(token)
++
++
++def copilot_headers(token: str | None, initiator: str = "agent", vision: bool = False) -> dict[str, str]:
++    try:
++        from .agent import VERSION
++    except ImportError:
++        try:
++            from agent import VERSION  # type: ignore[no-redef]
++        except ImportError:
++            VERSION = "0"
++    h = {"Editor-Version": COPILOT_EDITOR, "Editor-Plugin-Version": "copilot-chat/0.26.0",
++         "User-Agent": f"Freehand/{VERSION}", "Copilot-Integration-Id": "vscode-chat",
++         "Openai-Intent": "conversation-edits", "x-initiator": initiator}
++    if token:
++        h["Authorization"] = f"Bearer {token}"
++    if vision:
++        h["Copilot-Vision-Request"] = "true"
++    return h
++
++
++def copilot_catalog(token: str | None, api_base: str = COPILOT_API, refresh: bool = False) -> list[dict[str, Any]]:
++    """GET {api_base}/models, once per process (raises when it cannot be read)."""
++    base = api_base.rstrip("/")
++    if refresh or base not in _copilot_models:
++        req = urllib.request.Request(base + "/models", headers={**copilot_headers(token), "Accept": "application/json"})
++        with urllib.request.urlopen(req, timeout=15) as resp:
++            data = json.loads(resp.read().decode("utf-8"))
++        _copilot_models[base] = [m for m in data.get("data") or [] if isinstance(m, dict)]
++    return _copilot_models[base]
++
++
++def copilot_model_list(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """The chat models a picker shows: not hidden from the picker, not embeddings."""
++    out = []
++    for m in models:
++        cap = m.get("capabilities") or {}
++        if m.get("model_picker_enabled") is False or not m.get("id"):
++            continue
++        if cap.get("type", "chat") != "chat" or "embedding" in str(m["id"]).lower():
++            continue
++        out.append({"slug": m["id"], "name": m.get("name") or m["id"]})
++    return out
++
++
++def copilot_format(model: str, models: list[dict[str, Any]] | None) -> str:
++    """RESPONSES or CHAT for *model*: by the catalog's supported_endpoints, else by name."""
++    for m in models or []:
++        if m.get("id") == model and m.get("supported_endpoints"):
++            ends = m["supported_endpoints"]
++            if "/responses" in ends:
++                return RESPONSES
++            if "/chat/completions" in ends:
++                return CHAT
++    slug = model.split("/")[-1].lower()
++    return RESPONSES if slug.startswith(("gpt-5", "gpt-6")) or "codex" in slug or "astra" in slug else CHAT
++
++
++class _Request:
++    """The agent as one provider call sees it, with another item list (the transcript in the routed API's format)."""
++
++    def __init__(self, agent: Any, items: list[dict[str, Any]]) -> None:
++        self.__dict__["_agent"], self.__dict__["items"] = agent, items
++
++    def __getattr__(self, name: str) -> Any:
++        return getattr(self._agent, name)
++
++    def __setattr__(self, name: str, value: Any) -> None:
++        setattr(self._agent, name, value)
++
++
++class GitHubCopilot(Chat):
++    """GitHub Copilot over its API with a GitHub token, the SDK left out. The transcript is Chat-shaped; a model whose
++    catalog entry takes /responses is sent through Responses (the Responses items, encrypted reasoning included, kept
++    on the assistant message as `responses_output`), any other through Chat Completions, so switching between
++    Copilot models never changes the transcript format."""
++
++    name = GITHUB_COPILOT
++    api_base = COPILOT_API
++    api_key_env = None
++
++    def route(self, agent: Any, token: str | None) -> str:
++        try:
++            models = copilot_catalog(token, str(agent.cfg.get("api_base") or self.api_base))
++        except Exception:  # noqa: BLE001  (no catalog: route by name)
++            models = None
++        return copilot_format(str(agent.cfg.get("model") or ""), models)
++
++    @staticmethod
++    def responses_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
++        out: list[dict[str, Any]] = []
++        for it in items:
++            if it.get("role") == "assistant" and it.get("responses_output"):
++                out.extend(it["responses_output"])
++            else:
++                out.extend(chat_to_responses([it]))
++        return out
++
++    def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
++        kept, calls, text = super().digest(resp, keep_reasoning)
++        if not keep_reasoning:
++            kept[0].pop("responses_output", None)
++        return kept, calls, text
++
++    def strip_reasoning(self, items: list[dict[str, Any]]) -> int:
++        n = 0
++        for it in items:
++            if it.pop("responses_output", None) is not None:
++                n += 1
++        return super().strip_reasoning(items) + n
++
++    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
++        token = token or copilot_token()
++        if not token:
++            raise HTTPStatusError(401, "No GitHub token: set COPILOT_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN, or "
++                                  "sign in with `gh auth login`.")
++        items = agent.items
++        # "user" opens a person's turn; harness notes after tool results are the agent going on
++        k = len(items)
++        while k and items[k - 1].get("role") == "user":
++            k -= 1
++        initiator = "user" if k < len(items) and (k == 0 or items[k - 1].get("role") != "tool") else "agent"
++        vision = any(isinstance(it.get("content"), list) and any(
++            isinstance(p, dict) and p.get("type") == "image_url" for p in it["content"]) for it in items)
++        headers = copilot_headers(token, initiator, vision)
++        del headers["Authorization"]                       # the routed provider sets it from the token
++        if self.route(agent, token) == RESPONSES:
++            resp = Responses()
++            resp.extra_headers = headers
++            out = resp.send(_Request(agent, self.responses_items(items)), token, kind)
++            kept = resp.digest(out)[0]
++            msg: dict[str, Any] = {"role": "assistant", "content": ""}
++            for m in responses_to_chat(kept):
++                if m.get("role") == "assistant":
++                    msg["content"] += str(m.get("content") or "")
++                    if m.get("tool_calls"):
++                        msg.setdefault("tool_calls", []).extend(m["tool_calls"])
++            msg["responses_output"] = kept
++            return {**out, "output": msg}
++        chat = Chat()
++        chat.extra_headers = headers
++        sent = [{k: v for k, v in it.items() if k != "responses_output"} for it in items]
++        return chat.send(_Request(agent, sent), token, kind)
++
++
++PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot, GITHUB_COPILOT: GitHubCopilot}
+ 
+ 
+ # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
+-FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions"}
++FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions",
++                GITHUB_COPILOT: "Chat Completions"}
+ _OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format"
+ _ANTHROPIC_TOOL_ID = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+ 
+@@ -1893,9 +2088,11 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
+     if src == dst and src in PROVIDERS:
+         return items
+     to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,
+-               CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
++               CHAT: chat_to_responses, COPILOT: chat_to_responses,
++               GITHUB_COPILOT: lambda x: GitHubCopilot.responses_items(x)}.get(src)
+     from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
+-                 CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
++                 CHAT: responses_to_chat, COPILOT: responses_to_chat,
++                 GITHUB_COPILOT: responses_to_chat}.get(dst)
+     return from_resp(to_resp(items)) if to_resp and from_resp else None
+ 
+ def get(name: str | None) -> Any:
+diff --git a/src/freehand/session.py b/src/freehand/session.py
+index 3bdfcd3..916be65 100644
+--- a/src/freehand/session.py
++++ b/src/freehand/session.py
+@@ -28,7 +28,8 @@ from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+ PROMPT = Path(__file__).resolve().parent / "prompt.md"
+ DEFAULT_MODEL = "gpt-6.1-sol"
+ DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
+-                  providers.COPILOT: "auto"}
++                  providers.COPILOT: "auto",
++                  providers.GITHUB_COPILOT: "gpt-5-mini"}
+ DEFAULT_CATALOG_URL = "https://models.dev/api.json"
+ TRASHED_AT = ".trashed-at"
+ # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
+@@ -398,6 +399,10 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
+         if not copilot.available():
+             return copilot.INSTALL
+         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
++    if name == providers.GITHUB_COPILOT:
++        return None if providers.github_token() else (
++            "No GitHub token for GitHub Copilot: set COPILOT_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN, "
++            "or sign in with `gh auth login`.")
+     mode = str(cfg.get("auth") or "auto")
+     env = str(providers.key_env(cfg, prov) or "")
+     if mode == "google":
+diff --git a/src/freehand/ui.py b/src/freehand/ui.py
+index d342c2c..9248dc0 100644
+--- a/src/freehand/ui.py
++++ b/src/freehand/ui.py
+@@ -1260,7 +1260,7 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
+     format (None for one this does not know): the model reads on from there, as the person saw it."""
+     if provider == providers.RESPONSES:
+         return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+-    if provider == providers.CHAT:
++    if provider in (providers.CHAT, providers.COPILOT, providers.GITHUB_COPILOT):
+         return {"role": "assistant", "content": text}
+     if provider == providers.ANTHROPIC:
+         return {"role": "assistant", "content": [{"type": "text", "text": text}]}
+@@ -3160,6 +3160,12 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
+         result = copilot.invoke("models")
+         copilot.remember(result["status"])
+         return [m["slug"] for m in result["models"]]
++    if provider == providers.GITHUB_COPILOT:
++        token = providers.copilot_token()
++        if not token:
++            raise connections.DiscoveryGuidance(session.credentials_problem(cfg) or "No GitHub token.")
++        catalog = providers.copilot_catalog(token, str(cfg.get("api_base") or providers.COPILOT_API))
++        return [m["slug"] for m in providers.copilot_model_list(catalog)]
+     gw = cfg.get("gateway")
+     if gw:                                           # every model the gateway serves, whichever API it takes
+         return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
+diff --git a/src/freehand/workbench.py b/src/freehand/workbench.py
+index 1eca222..f886fe5 100644
+--- a/src/freehand/workbench.py
++++ b/src/freehand/workbench.py
+@@ -406,7 +406,7 @@ class Workbench:
+             return {"values": {k: v for k, v in settings.items() if k in ADVANCED},
+                     "defaults": {"models": session.DEFAULT_MODELS,
+                                  "reasoning_effort": session.DEFAULT_CONFIG["reasoning_effort"]},
+-                    "providers": ["openai-responses", "openai-chat", "anthropic", "copilot"]}
++                    "providers": ["openai-responses", "openai-chat", "anthropic", "copilot", "github-copilot"]}
+         if action == "skills":
+             root = auth.home() / "skills"
+             rows = []
+diff --git a/tests/test_github_copilot.py b/tests/test_github_copilot.py
+new file mode 100644
+index 0000000..8e5fe30
+--- /dev/null
++++ b/tests/test_github_copilot.py
+@@ -0,0 +1,197 @@
++"""The github-copilot provider, offline: a fake Copilot API (token exchange, /models, /responses, /chat/completions)."""
++from __future__ import annotations
++
++import json
++import subprocess
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++import pytest
++
++from fakes import SERVER_POLL_INTERVAL, load_runtime, make_session, say, send_json, send_sse, stream_events, call
++from freehand import cli
++from freehand.runtime import providers
++
++CATALOG = [
++    {"id": "gpt-5.4", "supported_endpoints": ["/responses", "/chat/completions"], "capabilities": {"type": "chat"}},
++    {"id": "claude-sonnet-5", "supported_endpoints": ["/chat/completions"], "capabilities": {"type": "chat"}},
++    {"id": "odd-codex", "supported_endpoints": ["/chat/completions"], "capabilities": {"type": "chat"}},
++    {"id": "hidden", "model_picker_enabled": False, "capabilities": {"type": "chat"}},
++    {"id": "text-embedding-3-small", "capabilities": {"type": "embeddings"}},
++]
++
++
++class FakeCopilot:
++    def __init__(self, exchange=True, catalog=CATALOG):
++        self.posts: list[tuple[str, dict, dict]] = []
++        self.gets: list[tuple[str, dict]] = []
++        srv = self
++
++        class Handler(BaseHTTPRequestHandler):
++            def log_message(self, *a):
++                pass
++
++            def do_GET(self):
++                srv.gets.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
++                if self.path == "/token" and exchange:
++                    send_json(self, 200, {"token": "tid=exchanged", "expires_at": int(time.time()) + 1800})
++                elif self.path == "/models" and catalog is not None:
++                    send_json(self, 200, {"data": catalog})
++                else:
++                    send_json(self, 404, {"message": "no"})
++
++            def do_POST(self):
++                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
++                srv.posts.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
++                k = len(srv.posts) - 1
++                if self.path.endswith("/responses"):
++                    first = not any(i.get("type") == "function_call_output" for i in body["input"])
++                    out = [call("bash", k, command="echo hi")] if first else [say("done responses")]
++                    out = [{"type": "reasoning", "id": f"rs{k}", "summary": [], "encrypted_content": f"enc{k}"}] + out
++                    resp = {"id": f"r{k}", "status": "completed", "model": body["model"], "output": out,
++                            "usage": {"input_tokens": 10, "output_tokens": 5}}
++                    send_sse(self, stream_events(resp))
++                    return
++                first = not any(m.get("role") == "tool" for m in body["messages"])
++                delta = ({"tool_calls": [{"index": 0, "id": f"c{k}", "type": "function",
++                                          "function": {"name": "bash", "arguments": '{"command": "echo hi"}'}}]}
++                         if first else {"role": "assistant", "content": "done chat"})
++                chunks = [{"choices": [{"index": 0, "delta": delta}]},
++                          {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if first else "stop"}]},
++                          {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}]
++                self.send_response(200)
++                self.send_header("Content-Type", "text/event-stream")
++                self.end_headers()
++                for c in chunks:
++                    self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
++                self.wfile.write(b"data: [DONE]\n\n")
++
++        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
++        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
++                         daemon=True).start()
++
++    def close(self):
++        self.httpd.shutdown()
++        self.httpd.server_close()
++
++
++@pytest.fixture(autouse=True)
++def clean(monkeypatch):
++    for k in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FREEHAND_COPILOT_TOKEN_URL"):
++        monkeypatch.delenv(k, raising=False)
++    providers._copilot_token.clear()
++    providers._copilot_models.clear()
++    yield
++    providers._copilot_token.clear()
++    providers._copilot_models.clear()
++
++
++def test_token_precedence(monkeypatch):
++    calls = []
++
++    def run(cmd, **kw):
++        calls.append(cmd)
++        return subprocess.CompletedProcess(cmd, 0, "gho_from_gh\n", "")
++    monkeypatch.setattr(subprocess, "run", run)
++    assert providers.github_token() == "gho_from_gh" and calls == [["gh", "auth", "token"]]
++    monkeypatch.setenv("GITHUB_TOKEN", "c")
++    assert providers.github_token() == "c"
++    monkeypatch.setenv("GH_TOKEN", "b")
++    assert providers.github_token() == "b"
++    monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "a")
++    assert providers.github_token() == "a"
++    assert len(calls) == 1
++
++
++def test_exchange_is_cached_and_falls_back_to_raw(monkeypatch):
++    srv = FakeCopilot()
++    try:
++        monkeypatch.setenv("GH_TOKEN", "gho_raw")
++        monkeypatch.setenv("FREEHAND_COPILOT_TOKEN_URL", srv.url + "/token")
++        assert providers.copilot_token() == "tid=exchanged"
++        assert providers.copilot_token() == "tid=exchanged"
++        assert len(srv.gets) == 1
++        h = srv.gets[0][1]
++        assert h["authorization"] == "token gho_raw" and h["accept"] == "application/json"
++        assert h["editor-version"] == "vscode/1.104.1"
++        providers._copilot_token["expires_at"] = time.time() + 30      # within 60 s of expiry: exchanged again
++        providers.copilot_token()
++        assert len(srv.gets) == 2
++        monkeypatch.setenv("FREEHAND_COPILOT_TOKEN_URL", srv.url + "/missing")
++        assert providers.copilot_token(force_refresh=True) == "gho_raw"
++    finally:
++        srv.close()
++
++
++def test_headers():
++    h = providers.copilot_headers("t", "user", vision=True)
++    assert h["Authorization"] == "Bearer t" and h["Editor-Version"] == "vscode/1.104.1"
++    assert h["Editor-Plugin-Version"] == "copilot-chat/0.26.0" and h["User-Agent"].startswith("Freehand/")
++    assert h["Copilot-Integration-Id"] == "vscode-chat" and h["Openai-Intent"] == "conversation-edits"
++    assert h["x-initiator"] == "user" and h["Copilot-Vision-Request"] == "true"
++    assert "Copilot-Vision-Request" not in providers.copilot_headers("t")
++
++
++def test_routing():
++    f = providers.copilot_format
++    assert f("gpt-5.4", CATALOG) == providers.RESPONSES
++    assert f("claude-sonnet-5", CATALOG) == providers.CHAT
++    assert f("odd-codex", CATALOG) == providers.CHAT                # the catalog beats the name
++    for name in ("gpt-5-mini", "gpt-6", "gpt-5.1-codex", "some-astra"):
++        assert f(name, None) == providers.RESPONSES
++    for name in ("claude-opus-4.5", "gemini-3-pro", "mai-1", "gpt-4.1"):
++        assert f(name, None) == providers.CHAT
++
++
++def test_model_list_filter(monkeypatch, capsys, isolated_home):
++    assert [m["slug"] for m in providers.copilot_model_list(CATALOG)] == ["gpt-5.4", "claude-sonnet-5", "odd-codex"]
++    srv = FakeCopilot(exchange=False)
++    try:
++        monkeypatch.setenv("GH_TOKEN", "gho_raw")
++        monkeypatch.setenv("FREEHAND_COPILOT_TOKEN_URL", srv.url + "/nothing")
++        monkeypatch.setattr(providers, "COPILOT_API", srv.url)
++        assert cli.main(["models", "--provider", "github-copilot"]) == 0
++        assert capsys.readouterr().out.split() == ["gpt-5.4", "claude-sonnet-5", "odd-codex"]
++        assert [g for g in srv.gets if g[0] == "/models"][0][1]["authorization"] == "Bearer gho_raw"
++    finally:
++        srv.close()
++
++
++@pytest.mark.parametrize("model,path", [("gpt-5.4", "/responses"), ("claude-sonnet-5", "/chat/completions")])
++def test_headless_turn(tmp_path, monkeypatch, model, path):
++    srv = FakeCopilot()
++    try:
++        monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "gho_raw")
++        monkeypatch.setenv("FREEHAND_COPILOT_TOKEN_URL", srv.url + "/token")
++        h = make_session(tmp_path, srv.url, provider="github-copilot", model=model, max_turns=5)
++        mod = load_runtime(h)
++        agent = mod.Agent(h)
++        assert agent.run() == 0
++    finally:
++        srv.close()
++    assert [p for p, _, _ in srv.posts] == [path, path]
++    first, second = srv.posts[0][1], srv.posts[1][1]
++    assert first["authorization"] == "Bearer tid=exchanged" and first["x-initiator"] == "user"
++    assert second["x-initiator"] == "agent" and first["copilot-integration-id"] == "vscode-chat"
++    assert first["user-agent"].startswith("Freehand/")
++    items = json.loads((h / "transcript.json").read_text())["items"]
++    replies = [i for i in items if i.get("role") == "assistant"]
++    assert replies[-1]["content"] == ("done responses" if path == "/responses" else "done chat")
++    if path == "/responses":                       # encrypted reasoning goes back on the next call
++        assert any(i.get("encrypted_content") == "enc0" for i in srv.posts[1][2]["input"])
++
++
++def test_switch_between_formats_keeps_transcript():
++    items = [{"role": "user", "content": "hi"},
++             {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
++                                                                 "function": {"name": "bash", "arguments": "{}"}}],
++              "responses_output": [{"type": "reasoning", "encrypted_content": "x"},
++                                   {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"}]},
++             {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
++    assert providers.convert(items, "github-copilot", "github-copilot") is items
++    resp = providers.convert(items, "github-copilot", "openai-responses")
++    assert resp[1]["type"] == "reasoning" and resp[-1]["type"] == "function_call_output"
++    back = providers.convert(resp, "openai-responses", "github-copilot")
++    assert back[1]["tool_calls"][0]["id"] == "c1"
+-- 
+2.47.3
+

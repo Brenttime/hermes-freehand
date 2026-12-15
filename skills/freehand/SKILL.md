@@ -26,4 +26,4 @@ metadata:
 ## Pitfalls
 - If the tools are missing, the plugin isn't enabled for this profile, or the session started before it was
   installed: `hermes plugins install Brenttime/hermes-freehand --enable`, then start a new session.
-- `copilot` mirroring needs a Freehand build with a `github-copilot` provider; otherwise pass provider/model.
+- `copilot` mirroring needs Freehand installed via the repo's `freehand-patch/install-freehand.sh`; otherwise pass provider/model.
