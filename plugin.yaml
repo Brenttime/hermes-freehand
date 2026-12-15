@@ -1,0 +1,8 @@
+name: freehand
+version: 0.1.0
+description: >
+  Run coding tasks in the Freehand harness (microsoft/FreeHand) as durable background
+  jobs. freehand_run starts a job on the calling agent's own model and effort, under a
+  systemd user unit so gateway restarts can't kill it; a completion notice re-enters the
+  chat. freehand_status / freehand_result / freehand_stop inspect and control jobs.
+author: Totoro (Hermes Agent)
