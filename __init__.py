@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import threading
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -145,7 +148,7 @@ RUN_SCHEMA = {
         "survives gateway restarts). Use this for coding work: builds, fixes, refactors, harness tests. "
         "Freehand runs on YOUR current model and reasoning effort unless the user named another. "
         "No turn/cost budget by default (auto-resumes on Freehand's per-run turn cap). "
-        "Returns a job_id at once; a completion notice arrives in chat when it ends. "
+        "Returns a job_id at once; Desktop shows live Freehand activity. A completion notice arrives in chat when it ends. "
         "Give a self-contained task: Freehand knows nothing of this conversation. "
         "Point it at a git repo or worktree; it has no sandbox."),
     "parameters": {
@@ -201,8 +204,15 @@ def handle_run(args: dict, task_id: str | None = None, session_id: str | None = 
         "job_id": job_id, "workdir": wd, "model": desc, "git_head": head if rc == 0 else None,
         "is_git": rc == 0, "session_id": session_id,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, indent=1))
+    # Sample before dispatch: terminal may finish a whole edit + commit before
+    # it returns. Presentation failures must never affect durable execution.
+    activity = None
+    with suppress(Exception):
+        from .activity import prepare
+        activity = prepare(j, parent_agent, wd, head if rc == 0 else None,
+                           lambda: handle_stop({"job_id": job_id}))
     cmd = (f"systemd-run --user --collect --wait --quiet --unit={_unit(job_id)} "
-           f"--property=KillMode=mixed bash {HERE / 'runner.sh'} {j}")
+           f"--property=KillMode=mixed bash {shlex.quote(str(HERE / 'runner.sh'))} {shlex.quote(str(j))}")
     launched = False
     try:
         if _CTX is None:
@@ -218,6 +228,9 @@ def handle_run(args: dict, task_id: str | None = None, session_id: str | None = 
     if not launched:
         subprocess.Popen(["bash", "-c", cmd], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if activity:
+        with suppress(Exception):
+            threading.Thread(target=activity.run, args=(_state,), name=_unit(job_id), daemon=True).start()
     time.sleep(1.5)
     return _ok(job_id=job_id, unit=_unit(job_id), model=desc, workdir=wd, state=_state(job_id),
                git=rc == 0, note=launch_note,
@@ -294,9 +307,11 @@ def handle_stop(args: dict, **_) -> str:
     if not j:
         return _err(f"no job {jid}")
     rc, out = _sh("systemctl", "--user", "stop", _unit(jid), timeout=60)
-    if not (j / "end.json").exists():
-        (j / "end.json").write_text(json.dumps({"status": "stopped", "exit_code": 130,
-                                                "ended": time.strftime("%Y-%m-%dT%H:%M:%S%z")}))
+    if rc == 0 and not (j / "end.json").exists():
+        tmp = j / f"stop-{uuid.uuid4().hex}.tmp"
+        tmp.write_text(json.dumps({"status": "stopped", "exit_code": 130,
+                                   "ended": time.strftime("%Y-%m-%dT%H:%M:%S%z")}))
+        tmp.replace(j / "end.json")
     return _ok(job_id=jid, stopped=rc == 0, detail=out)
 
 

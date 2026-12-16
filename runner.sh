@@ -21,7 +21,7 @@ while [ "$(last_status)" = "stopped_max_turns" ] && [ "$n" -lt "$MAXR" ]; do
   freehand "${ARGS[@]}" -c -p "Continue the task until it is complete and verified." --json >> "$J/events.jsonl" 2>> "$J/run.err"; rc=$?
 done
 python3 - "$J" "$rc" "$n" <<'EOF'
-import json, sys, datetime
+import json, sys, datetime, os
 j, rc, n = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 res = {}
 for line in open(f"{j}/events.jsonl", errors="replace"):
@@ -31,7 +31,9 @@ for line in open(f"{j}/events.jsonl", errors="replace"):
 out = {"status": res.get("status", "error" if rc else "unknown"), "exit_code": rc, "resumes": n,
        "summary": res.get("summary", ""), "usage": res.get("usage"),
        "ended": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
-json.dump(out, open(f"{j}/end.json", "w"), indent=1)
+with open(f"{j}/end.tmp", "w") as f:
+    json.dump(out, f, indent=1)
+os.replace(f"{j}/end.tmp", f"{j}/end.json")
 print(f"FREEHAND JOB {j.rsplit('/',1)[-1]} finished: status={out['status']} exit={rc} resumes={n}")
 print((out["summary"] or "")[:1500])
 EOF

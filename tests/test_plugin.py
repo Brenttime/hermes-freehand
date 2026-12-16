@@ -1,17 +1,10 @@
 """Offline tests: python -m pytest -q tests (from the plugin dir)."""
-import importlib.util
 import json
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("fhplugin", Path(__file__).resolve().parents[1] / "__init__.py")
-fh = importlib.util.module_from_spec(spec)
-sys.modules["fhplugin"] = fh
-spec.loader.exec_module(fh)
-
+import fhplugin as fh
 
 def agent(**kw):
     base = dict(model="m", provider="", base_url="", api_key="", reasoning_config=None)
@@ -62,3 +55,34 @@ def test_run_rejects_missing_workdir_and_unknown_agent(tmp_path):
 def test_status_and_result_unknown_job():
     assert not json.loads(fh.handle_status({"job_id": "nope"}))["success"]
     assert not json.loads(fh.handle_result({"job_id": "../etc"}))["success"]
+
+
+def test_runner_resumes_and_sends_final_notice_with_fixture_cli(tmp_path):
+    import os
+    import subprocess
+
+    # Isolated PATH/HOME: this fixture is the only Freehand CLI called.
+    cli = tmp_path / '.local/bin/freehand'
+    cli.parent.mkdir(parents=True)
+    cli.write_text('''#!/bin/bash
+[[ "$*" == *--json* ]] || exit 5
+if [[ "$*" == *-c* ]]; then
+    echo '{"type": "result", "status": "done", "summary": "verified"}'
+else
+    echo '{"type": "reasoning", "delta": "hidden"}'
+    echo '{"type": "result", "status": "stopped_max_turns"}'
+fi
+''')
+    cli.chmod(0o700)
+    job = tmp_path / 'job'
+    job.mkdir()
+    (job / 'args').write_text('--effort\nhigh\n')
+    (job / 'prompt.txt').write_text('fixture')
+    (job / 'workdir').write_text(str(tmp_path))
+    p = subprocess.run(['bash', str(fh.HERE / 'runner.sh'), str(job)],
+                       env={'HOME': str(tmp_path), 'PATH': os.defpath}, capture_output=True,
+                       text=True, timeout=10, check=True)
+    assert 'FREEHAND JOB job finished: status=done exit=0 resumes=1' in p.stdout
+    assert 'verified' in p.stdout and 'hidden' not in p.stdout
+    assert json.loads((job / 'end.json').read_text())['resumes'] == 1
+    assert not (job / 'end.tmp').exists()
