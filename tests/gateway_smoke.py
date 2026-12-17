@@ -10,6 +10,37 @@ import tempfile
 from types import SimpleNamespace
 
 
+# Synthetic reproduction of the four-call Desktop smoke, not captured logs.
+GROVE = """def grove(n):
+    if n < 0:
+        raise ValueError(n)
+    return n * 2
+"""
+TEST_GROVE = """import unittest
+from grove import grove
+
+
+class GroveTests(unittest.TestCase):
+    def test_zero(self):
+        self.assertEqual(grove(0), 0)
+
+    def test_positive(self):
+        self.assertEqual(grove(2), 4)
+
+    def test_negative_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            grove(-1)
+
+"""
+
+
+def shell_events(job, command, output=''):
+    start = dict(type='tool_start', name='bash', args=dict(command=command, timeout_s=10, description='hidden'))
+    end = dict(type='tool_end', name='bash', result=output + '[exit 0, 0.1s]')
+    with (job / 'events.jsonl').open('a') as log:
+        log.write(json.dumps(start) + '\n' + json.dumps(end) + '\n')
+
+
 def setup(root):
     home = root / 'hermes-test-home'
     plugin = home / 'plugins/freehand'
@@ -66,7 +97,18 @@ def model_transport(results, plan):
         reply = {'role': 'assistant', 'content': 'fixture finished'}
         last = data['messages'][-1]
         if last['role'] == 'tool':
-            results.append(json.loads(last['content']))
+            result = json.loads(last['content'])
+            results.append(result)
+            # A deterministic caller following the plugin instructions. Derive
+            # the actual Markdown ONLY from the foreground response it received.
+            checks = result.get('progress', {}).get('checks')
+            if result.get('file_summary') and checks:
+                files = result['file_summary']['files']
+                lines = [f"- `{f['path']}` +{f['added']}/-{f['removed']}" for f in files]
+                check = checks[-1]
+                reply['content'] = '\n'.join(['**Files**', *lines, '',
+                    f"**Checks** {check['check']}: exit {check['exit_code']} · {check['reported_counts']}"])
+
         if tools and plan:
             assert 'tool_call' in tools and 'freehand_run' not in tools and 'freehand_follow' not in tools, tools
             name, params = plan.pop(0)
@@ -119,6 +161,11 @@ async def probe(root):
             (job / 'end.json').write_text('{"status":"done","exit_code":0,"summary":"Updated quick.py."}')
         elif len(launches) == 3:
             Path('quick.py').write_text('x = 3\ny = 3\n')
+        elif len(launches) == 4:
+            job = Path(args['command'].split()[-1])
+            Path('grove.py').write_text(GROVE)
+            shell_events(job, f"cat > grove.py <<'PY'\n{GROVE}PY")
+            shell_events(job, 'sleep 5')
         return '{"session_id":"fixture"}'
 
     registry.get_entry('terminal').handler = launch  # leave ctx.dispatch_tool and nested dispatch intact
@@ -230,8 +277,6 @@ async def probe(root):
         fast = await prompt(sid, 'fast', ('freehand_run', params))
         assert len(edits(fast)) == 1 and results[-1]['agent_public_summary'] == 'Updated quick.py.', results[-1]
         assert results[-1]['state'] == 'completed' and not results[-1]['continue_follow']
-        history = await rpc('session.history', session_id=sid)
-        assert 'freehand-observed:' not in str(history)
 
         def finish():
             assert results[-1]['continue_follow'] and results[-1]['pending'] == 1 and not results[-1]['projected'], results[-1]
@@ -243,24 +288,79 @@ async def probe(root):
         multi = await prompt(sid, 'windows', ('freehand_run', params), ('freehand_follow', finish))
         assert results[-1]['state'] == 'completed' and results[-1]['projected'] == 2, results[-1]
         assert len(edits(multi)) == 2
-        for turn in (backlog, fast, multi):
+
+        def finish_grove():
+            first = results[-1]
+            assert first['continue_follow'] and first['pending'] == 1 and not first['projected']
+            assert first['progress']['recent_files'] == ['grove.py']
+            current = root / 'jobs' / first['job_id']
+            Path('test_grove.py').write_text(TEST_GROVE)
+            shell_events(current, f"cat > test_grove.py <<'PY'\n{TEST_GROVE}PY")
+            # Run only the synthetic fixture tests, not any Freehand commands.
+            run = subprocess.run([sys.executable, '-B', '-m', 'unittest', '-v'], text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True, timeout=10)
+            shell_events(current, 'python3 -B -m unittest -v', run.stdout)
+            (current / 'end.json').write_text('{"status":"done","exit_code":0}')
+            return {'job_id': current.name}
+
+        grove = await prompt(sid, 'grove', ('freehand_run', params), ('freehand_follow', finish_grove))
+        final = results[-1]
+        assert final['state'] == 'completed' and final['projected'] == 2 and not final['omitted']
+        assert final['file_summary'] == dict(truncated=False, files=[dict(path='grove.py', added=4, removed=0),
+                                                                     dict(path='test_grove.py', added=15, removed=0)])
+        assert final['progress']['groups'] == dict(editing=2, waiting=1, checks=1)
+        assert final['progress']['recent_files'] == ['grove.py', 'test_grove.py']
+        assert len(edits(grove)) == 2 and 'test_negative_raises_value_error' in str(edits(grove))
+        activity = [e for e in grove if e['type'] == 'subagent.progress']
+        assert 'Edit requests: grove.py' in str(activity) and 'Other' not in str(activity)
+        assert 'unittest: exit 0 · Ran 3 tests · OK' in str(activity)
+        assert not any(x in str(activity) for x in ('hidden', 'sleep', 'cat >', 'GroveTests', str(root)))
+        history = await rpc('session.history', session_id=sid)
+        assert not any(x in str(history) for x in ('freehand-observed:', 'test_negative_raises', 'GroveTests', 'cat >'))
+        # session.history is the display projection (omits tool bodies).
+        # Verify the real tool result separately in the gateway's stored rows.
+        from gateway.session_local_recovery import transcript_target
+        from gateway.session_persistence import authority_persistence
+        from persistence.conversation.messages import ConversationRequest
+        target = transcript_target(authority, SessionRef('default', sid))
+        store = authority_persistence(authority).messages
+        rows = await asyncio.to_thread(store.read_conversation, target, ConversationRequest(include_lineage=True))
+        stored = [row.as_openai_message() for row in rows]
+        last_tool = next(m for m in reversed(stored) if m['role'] == 'tool')
+        assert json.loads(last_tool['content'])['file_summary'] == final['file_summary']
+        assert not any(x in str(stored) for x in ('freehand-observed:', 'test_negative_raises', 'GroveTests', 'cat >'))
+        assert '`test_grove.py` +15/-0' in history['messages'][-1]['text']
+        assert 'grove.py' not in str(await rpc('session.history', session_id=other))
+        print('OK: grove across two windows, +4/+15, live unittest exit 0 (3 tests), summary and Markdown in history')
+        for turn in (backlog, fast, multi, grove):
             assert turn.index(edits(turn)[-1]) < next(i for i, e in enumerate(turn) if e['type'] == 'message.complete')
             assert not any(e['type'] == 'tool.start' and e['payload']['name'] == 'edit_file' for e in turn)
             for e in edits(turn):
                 p = e['payload']
                 assert e.get('execution_generation') and p['name'] == 'edit_file' and p['args']['observation_only']
                 assert p['tool_id'].startswith('freehand-observed:') and 'Freehand' in p['inline_diff']
-        assert len(launches) == 3 and all(not a['notify'] for a, _ in launches)
+        assert len(launches) == 4 and all(not a['notify'] for a, _ in launches)
         print('OK: fast completion and same-turn deferred follow, generation-stamped edit projections, no relaunch')
         if len(sys.argv) > 1:
-            Path(sys.argv[1]).write_text(json.dumps(dict(fast=fast, multi=multi, backlog=backlog, history=history)))
+            Path(sys.argv[1]).write_text(json.dumps(dict(fast=fast, multi=multi, backlog=backlog, grove=grove,
+                                                        history=history)))
         await prompt(sid, 'background', ('freehand_run', dict(params, mode='async')))
-        assert len(launches) == 4 and launches[-1][0]['notify'] and results[-1]['mode'] == 'async'
+        assert len(launches) == 5 and launches[-1][0]['notify'] and results[-1]['mode'] == 'async'
         bg = root / 'jobs' / results[-1]['job_id']
         (bg / 'end.json').write_text('{"status":"done","exit_code":0}')
         await wait(lambda: json.loads((bg / 'live_activity.json').read_text())['reason'] == 'completed')
         assert not (root / 'unexpected-launch').exists()
         print('OK: async opt-out with notice')
+
+        # The installed, forced redactor must still see the entire original
+        # declaration. Register a synthetic pattern in this isolated process.
+        from agent.redact import register_redaction_patterns, redact_sensitive_text
+        from hermes_plugins.freehand.changes import _describe
+        assert redact_sensitive_text(TEST_GROVE, force=True) == TEST_GROVE
+        assert register_redaction_patterns(['test_negative_raises_value_error']) == 1
+        assert redact_sensitive_text(TEST_GROVE, force=True) != TEST_GROVE
+        assert _describe('test_grove.py', None, TEST_GROVE.encode()).omitted == 'redacted'
+        print('OK: installed Hermes redactor can still veto the exempt declaration')
     finally:
         await conn.close()
 

@@ -11,6 +11,7 @@ import time
 import weakref
 from collections import deque
 
+from .changes import safe_path
 from .progress import Progress
 
 
@@ -97,6 +98,8 @@ class Feed:
         self.finished = None
         self.pending = deque()
         self.recent = deque(maxlen=12)
+        self.files = {}
+        self.truncated = False
         self.progress = Progress().snapshot()
         self.worktree = None
         self.total = self.projected = self.omitted = self.size = 0
@@ -105,10 +108,40 @@ class Feed:
             _prune()
             _feeds[job] = self
 
+    def _count(self, change):
+        # Same semantics as Review: observed transitions, NOT a net Git diff.
+        # Keep stats even for safe names with no displayable patch. Never
+        # substitute zero if any transition had unknown counts.
+        path = change.path
+        if path not in self.files and len(self.files) >= 32:
+            self.truncated = True
+            return
+        totals = self.files.setdefault(path, dict(path=path, added=0, removed=0))
+        if totals['added'] is None or change.added is None:
+            totals.update(added=None, removed=None)
+        else:
+            totals['added'] += change.added
+            totals['removed'] += change.removed
+
+    def _file_summary(self):
+        # Persist through the genuine foreground tool reply in Hermes history,
+        # not a profile-wide job sidecar. Bound escaped Unicode names as well.
+        rows = []
+        remaining = 4096
+        for row in self.files.values():
+            remaining -= len(json.dumps(row)) + 2
+            if remaining < 0:
+                break
+            rows.append(row.copy())
+        return dict(files=rows, truncated=self.truncated or len(rows) < len(self.files))
+
     def update(self, progress, root=None, changes=()):
         with self.condition:
             self.progress = progress.snapshot()
             for change in changes:
+                if not safe_path(change.path):
+                    continue
+                self._count(change)
                 self.total += 1
                 self.recent.append(change.stats())
                 diff = change.diff
@@ -165,6 +198,7 @@ class Feed:
     def snapshot(self, warning=None):
         with self.condition:
             return dict(progress=self.progress, recent_observed_changes=list(self.recent),
+                        file_summary=self._file_summary() if self.finished is not None else None,
                         worktree=self.worktree,
                         observations=self.total, projected=self.projected, omitted=self.omitted,
                         pending=len(self.pending), watcher_done=self.finished is not None,

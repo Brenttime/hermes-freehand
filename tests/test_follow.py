@@ -164,3 +164,41 @@ def test_summary_bounded_and_only_from_final_public_answer():
     assert answer.startswith('# Findings\n\nUpdated `parser.py`.')
     assert len(answer) <= 1600 and len(answer.splitlines()) <= 20 and 'hidden' not in answer
     assert not progress.public_summary(dict(end, exit_code=False))
+
+
+def test_final_file_summary_spans_windows_and_recent_eviction(job):
+    turn = Turn()
+    feed = follow.Feed(job, turn)
+    info = progress.Progress()
+    feed.update(info, job, [_describe('grove.py', None, b'first\n'), _describe('data', None, b'binary\0')])
+    assert plugin._follow(feed, turn, 0)['file_summary'] is None
+    feed.update(info, job, [_describe(f'{i}.txt', None, b'x\n') for i in range(13)])
+    feed.update(info, job, [_describe('grove.py', b'first\n', b'second\nthird\n'),
+                            _describe('data', None, b'ok\n'), _describe('notes', None, b'token = hidden\n')])
+    feed.finish('completed')
+    (job / 'end.json').write_text('{"status":"done","exit_code":0}')
+    data = plugin._follow(feed, turn, 1)
+    summary = data['file_summary']
+    assert not summary['truncated'] and len(summary['files']) == 16
+    assert summary['files'][:3] == [dict(path='grove.py', added=3, removed=1),
+                                    dict(path='data', added=None, removed=None),
+                                    dict(path='0.txt', added=1, removed=0)]
+    assert summary['files'][-1] == dict(path='notes', added=1, removed=0)
+    assert all(x not in str(data) for x in ('first', 'second', 'third', 'hidden', str(job)))
+    assert summary == plugin._follow(feed, turn, 0)['file_summary']
+    for guidance in (data['hint'], plugin.RUN_SCHEMA['description'], plugin.FOLLOW_SCHEMA['description']):
+        assert 'file_summary.files' in guidance and 'Markdown' in guidance and 'Checks' in guidance
+    assert list(job.iterdir()) == [job / 'end.json']
+
+
+def test_summary_paths_and_serialized_size_bounded(job):
+    turn = Turn()
+    feed = follow.Feed(job, turn)
+    paths = ['.env', '../outside', '/outside', 'secret.txt', 'events.jsonl', 'x' * 32, 'bad\nname']
+    feed.update(progress.Progress(), job, [_describe(p, None, b'x') for p in paths])
+    assert feed.snapshot()['observations'] == 0
+    feed.update(progress.Progress(), job, [_describe(str(i) + '/' + '漢' * 30, None, b'x') for i in range(80)])
+    feed.finish('completed')
+    summary = feed.snapshot()['file_summary']
+    assert summary['truncated'] and 0 < len(summary['files']) < 32
+    assert len(json.dumps(summary['files'])) <= 4096

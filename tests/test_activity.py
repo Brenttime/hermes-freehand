@@ -46,9 +46,9 @@ def test_command_allowlist_and_real_json_footers():
         return progress.operation({'name': 'bash', 'args': {'command': cmd}})[:2]
 
     assert operation('cd /tmp && uv run --with pytest python -m pytest -q tests') == ('checks', 'pytest')
-    for cmd in ('pytest -q && cat /private/file', 'cat > .env <<EOF\nhidden\nEOF', 'pytest || true',
+    for cmd in ('pytest -q && cat /private/file', 'python3 -B -m unittest -v || true', 'pytest || true',
                 "echo 'pytest'", 'cd /tmp; pytest', 'echo hi | pytest', 'pytest > output'):
-        assert operation(cmd) == ('other', 'Other operations')
+        assert operation(cmd) == ('other', None)
     assert progress.outcome({'result': 'hidden'}) == {}
     assert progress.outcome({'result': 'hidden\n[exit 1, 0.1s]'}) == {'exit_code': 1, 'seconds': .1}
     assert progress.outcome({'result': '[killed after 30s timeout]'}) == {'timeout_seconds': 30}
@@ -303,3 +303,53 @@ def test_inspection_wall_collapses_to_one_group_and_real_paths(gateway):
     assert 'pytest: exit 0 · 4 passed' in text
     assert not any(s in text for s in (' sed ', 'cd ', '#48', '.env', 'hidden', 'OK (exit'))
     assert events[-1][2]['tool_count'] == 49
+
+
+@pytest.mark.parametrize('suffix, code, expected', [
+    ('OK', 0, 'Ran 3 tests · OK'), ('OK (skipped=1)', 0, 'Ran 3 tests · OK (skipped=1)'),
+    ('FAILED (failures=1, errors=2)', 1, 'Ran 3 tests · FAILED (failures=1, errors=2)'),
+    ('OK\nextra output', 1, None), ('FAILED (errors=hidden)', 1, None), ('OK (hidden)', 0, None),
+])
+def test_standalone_unittest_suffix(suffix, code, expected):
+    p = progress.Progress()
+    p.record({'type': 'tool_start', 'name': 'bash', 'args': {'command': 'python3 -B -m unittest -v'}})
+    result = f'hidden\nRan 3 tests in 0.000s\n\n{suffix}\n[exit {code}, 0.1s]'
+    label = p.record({'type': 'tool_end', 'name': 'bash', 'result': result})
+    assert label.startswith(f'unittest: exit {code}') and p.checks[0].get('reported_counts') == expected
+    assert 'hidden' not in str(p.snapshot()) + label
+    assert progress.outcome({'result': 'hidden[exit 0, 0.2s]'}) == {}
+
+
+def test_compound_and_opaque_calls_never_claim_test_exits(tmp_path):
+    commands = ["git status --short ; ls . ; cat x.py", "cat x.py ; git status --short",
+                "ssh example 'python3 -B -m unittest -v && false'",
+                "cd sub && python3 - <<'PY'\nprint('pytest')\nPY\nscp x example:",
+                "apply_patch <<'PATCH'\n" + 'hidden' * 500 + "\nPATCH\npytest",
+                "cd sub && cat > x.py <<'PY'\npytest\nPY\nssh example 'pytest'", 'sleep 5', 'unknown']
+    for command in commands:
+        write(tmp_path, {'type': 'tool_start', 'name': 'bash', 'args': {'command': command, 'description': 'hidden'}},
+              {'type': 'tool_end', 'name': 'bash', 'result': 'Ran 3 tests in 0.1s\n\nOK\n[exit 1, 1.2s]'})
+    data = plugin._progress(tmp_path)
+    assert data['groups'] == dict(git=1, inspection=1, remote=1, scripts=1, editing=2, waiting=1, other=1)
+    assert data['latest_activity'] == 'Edit requests' and data['nonzero_or_timeout'] == len(commands)
+    assert not data['checks'] and not data['recent_files']
+    assert not any(s in str(data) for s in ('hidden', 'example', 'x.py', 'Other', 'pytest', 'OK'))
+
+
+def test_live_heredoc_paths_are_local_and_verified(tmp_path):
+    root = tmp_path / 'checkout'
+    sub = root / 'source'
+    sub.mkdir(parents=True)
+    subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+    (root / '.gitignore').write_text('ignored.py\n')
+    for name in ('grove.py', 'ignored.py', '.env', 'token.py'):
+        (sub / name).write_text('pass\n')
+    (sub / 'link.py').symlink_to(sub / 'grove.py')
+    tree = activity.Worktree(root, None)
+    for name in ('grove.py', 'ignored.py', '.env', 'token.py', 'missing', 'link.py', '../.gitignore', '/etc/hosts'):
+        cmd = f"cd {sub} && cat > {name} <<'PY'\nhidden\nPY"
+        event = {'name': 'bash', 'args': {'command': cmd, 'description': 'hidden'}}
+        paths = ['source/grove.py'] if name == 'grove.py' else []
+        assert progress.operation(event, tree) == ('editing', 'Edit requests', paths)
+    for cmd in ('pytest -k source/grove.py', 'rg -n source/grove.py', 'grep -e source/grove.py'):
+        assert progress.operation({'name': 'bash', 'args': {'command': cmd}}, tree)[2] == []

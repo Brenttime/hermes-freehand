@@ -18,10 +18,14 @@ _MAX_PATCH = 24 * 1024
 _PRIVATE = re.compile(
     r"(?i)secret|password|passwd|passphrase|credential|authorization|bearer|cookie|"
     r"api[_. -]?key|token|private[_. -]?key|access[_. -]?key|auth[_. -]?key|"
-    r"\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|eyJ)|"
-    r"[^\s/]{1,100}:[^\s/]{1,100}@|://|[\w+/=-]{32,}|<\s*/?\s*(?:think|reasoning)|"
+    r"(?<![a-z0-9])(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|eyJ)|"
+    r"[^\s/]{1,100}:[^\s/]{1,100}@|://|<\s*/?\s*(?:think|reasoning)|"
     r"(?:^|[^a-z])(?:pwd|key|auth|pin|login|pass|jwt|dsn)\b[\s\x22\x27]*[:=]|-----BEGIN "
 )
+_OPAQUE = re.compile(r'[\w+/=-]{32,}')
+# Only the identifier span of a plain Python test declaration can be exempt
+# from the length heuristic. No values, defaults, comments or opaque suffixes.
+_TEST_DEF = re.compile(r'(?m)^[ \t]*def (test_(?:[a-z]{1,16}_){2,10}[a-z]{1,16})\((?:self)?\):[ \t]*\r?$')
 _PRIVATE_PATH = re.compile(
     r"(?i)(?:^|/)(?:\.git|\.ssh|\.aws|\.gnupg|\.freehand|\.hermes|\.netrc|\.npmrc|\.pypirc|"
     r"\.docker|auth\.json|\.htpasswd|\.git-credentials|\.kube|\.env[^/]*|id_(?:rsa|dsa|ecdsa|ed25519)[^/]*)(?:/|$)|"
@@ -30,16 +34,29 @@ _PRIVATE_PATH = re.compile(
 )
 
 
-def _safe_path(path: str) -> bool:
+def safe_path(path: str) -> bool:
     return (0 < len(path) <= 240 and path.isprintable() and path.strip() == path and not path.startswith(('/', ':', '-'))
             and not re.search(r'[\\<>`$|;{}\[\]?!#]', path)
             and not set(path.split('/')).intersection(('', '.', '..'))
-            and not _PRIVATE_PATH.search(path) and not any(_PRIVATE.search(p) for p in path.split('/')))
+            and not _PRIVATE_PATH.search(path)
+            and not any(_PRIVATE.search(p) or _OPAQUE.search(p) for p in path.split('/'))
+            and not _host_sensitive(path))
 
 
-def sensitive(text: str) -> bool:
+def sensitive(text: str, *, python_source=False) -> bool:
     if _PRIVATE.search(text):
         return True
+    if _OPAQUE.search(text):
+        if not python_source:
+            return True
+        declarations = {match.span(1) for match in _TEST_DEF.finditer(text)}
+        if any(match.span() not in declarations for match in _OPAQUE.finditer(text)):
+            return True
+    return _host_sensitive(text)
+
+
+def _host_sensitive(text):
+    # Hermes always sees the original, complete text, including declarations.
     try:
         from agent.redact import redact_sensitive_text
     except ImportError:
@@ -94,7 +111,7 @@ def _describe(path: str, old: bytes | None, new: bytes | None) -> Change:
         reason = 'unsupported'
     elif len(patch.encode()) > _MAX_PATCH:
         reason = 'large'
-    elif sensitive(before + '\n' + after):
+    elif sensitive(before + '\n' + after, python_source=path.endswith('.py')):
         reason = 'redacted'
     else:
         return Change(path, kind, added, removed, patch)
@@ -171,7 +188,7 @@ class Worktree:
         return self._git('cat-file', 'blob', oid.decode('ascii'))
 
     def _candidate(self, path: str) -> bool:
-        if not _safe_path(path):
+        if not safe_path(path):
             return False
         # Git refuses the *whole* check-ignore batch if one path is beyond a
         # symlink. Filter it first; _read still verifies every open atomically.

@@ -20,8 +20,19 @@ uses Freehand's own config. `max_resumes` controls continuation at Freehand's tu
 
 The **calling Hermes** writes ordinary assistant Markdown. The tool instructions and
 [bundled workflow](skills/freehand/SKILL.md) ask it to report focus, evidence, check
-outcomes and known acceptance criteria between windows, then finish in chat. These
-are model decisions, not text injected by a daemon. Follow while `continue_follow`
+outcomes and known acceptance criteria between windows, then finish in chat.
+The final foreground run/follow result includes `file_summary.files`: safe relative
+paths with cumulative observed `added`/`removed` counts across **all** windows,
+including files no longer in `recent_observed_changes`. Unknown counts are null.
+The list is bounded to the first 32 paths and 4 KiB serialized; check
+`file_summary.truncated` and `worktree` for limits. This is a summary of samples,
+not a complete inventory, net diff, or proof of who made the changes.
+
+Use those rows and `progress.checks` in a normal final **Files / Checks** report.
+Hermes stores the real tool reply in its conversation. Desktop's `session.history`
+display omits tool bodies, but retains that assistant Markdown across reloads.
+Writing the report is the caller's decision, not text injected by a daemon.
+There is no new job-side store of paths, diffs or logs. Follow while `continue_follow`
 is true, not by rerunning the task. A tool window bounds the wait, not the model's
 whole turn, launch, Git I/O or job duration. If ending early, keep the ID: foreground
 requests **no** terminal notice. Follow in a later active turn of the same live
@@ -55,9 +66,9 @@ This uses version-specific Hermes internals, not a stable plugin card API.
   run/follow call, after the final sample. Repeating follow doesn't double them.
   Later assistant boundaries or a new user turn can hide the card. The native
   Review action looks at the actual workspace, which may differ after a commit.
-- **Not persisted on history reload.** `session.history` contains the genuine
-  deferred run/follow calls and replies, not extra viewer projections. Reloading from
-  that history loses the widget. Persistent parity would need a core path to store
+- **The card itself is not persisted.** `session.history` shows genuine deferred
+  run/follow calls, not extra viewer projections. Reloading loses the widget,
+  not the assistant's final report. Persistent parity would need a core path to store
   attributed external edits and hydrate them as message parts. There's no safe
   plugin-only way to force placement on arbitrary later messages either.
 - The feed is in-process, owner-scoped and single-consumer. Completed feeds expire
@@ -75,7 +86,11 @@ This uses version-specific Hermes internals, not a stable plugin card API.
   misleading counts. Only displayable text deltas can yield green/red stats.
 - Tools return bounded activity buckets, validated operands, recent check exit codes
   and strictly parsed count suffixes where available, not shell commands or output.
-  A `cd … && pytest` exit describes the command as a whole. No invented findings.
+  For example, `python3 -B -m unittest -v` can yield `unittest: exit 0 · Ran 3 tests · OK`.
+  A `cd … && pytest` exit describes the command as a whole. Compound scripts and
+  remote commands get fixed activity labels, not inferred test exits. Heredoc
+  bodies are never parsed for activity. Only a live worktree can validate file
+  operands; status/result replay does not recover those names.
   Only successful final public summaries are eligible; they are **untrusted claims**,
   bounded and filtered. No reasoning/text stream, stderr, private prompt or raw
   JSONL in the activity view. Redaction is heuristic. Use only repositories and
@@ -168,8 +183,10 @@ rm -f "$F"
 
 The smoke uses temporary homes/repo, real WebSocket dispatcher, session authority,
 AIAgent and deferred `tool_call`, deterministic HTTP responses and a terminal stub.
-The JS test bundles the installed `useMessageStream`, runtime conversion, settled
-selector, parser, `ChangedFilesCard` and `DiffCount` without editing Hermes. It
+The JS test bundles the installed `useMessageStream`, subagent store, runtime conversion, settled
+selector, parser, `ChangedFilesCard` and `DiffCount` without editing Hermes. The
+two-window grove fixture runs real local unittests, checks the forced Hermes
+redactor, stored tool reply and an assistant report derived from that reply. It
 feeds captured frames through `message.complete`, tests DOM text, color classes,
 button targets and actual `session.history` hydration. A headless shell supplies
 assistant-ui state, UI services, motion/icons, labels and action spies. This isn't

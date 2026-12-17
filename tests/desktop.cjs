@@ -21,7 +21,7 @@ const atom = {get: () => undefined, subscribe: () => noop, listen: () => noop}
 return new Proxy({
   __esModule:true, QueryClient:class {setQueryDefaults(){}}, isRecord: x=>!!x && typeof x==='object' && !Array.isArray(x),
   useI18n: () => ({ t: { assistant: { thread: {
-    filesChanged: n => n + ' file changed', reviewChanges: 'Review'
+    filesChanged: n => n + (n === 1 ? ' file changed' : ' files changed'), reviewChanges: 'Review'
   }}}}),
   useSessionView: () => ({kind:'primary'}), useComposerScope: () => ({target:'main'}),
   $hapticsMuted:{get:()=>true}, $voicePlayback:{...atom,get:()=>({status:"idle"})}, useStore: noop, replayPendingApproval:async()=>{}, FadeScroll: pass, Tip: pass, FileTypeIcon: () => null,
@@ -39,6 +39,7 @@ async function main() {
     define:{"import.meta.hot":"false"},nodePaths: [deps], platform:'node', bundle:true, write:false, format:'cjs', jsx:'automatic',
     alias: {'@': src, '@hermes/shared': path.join(hermes,'apps/shared/src')},
     plugins:[{name:'headless', setup(build){
+      build.onResolve({filter:/^@\/store\/subagents$/}, () => ({path:path.join(src,'store/subagents.ts')}))
       build.onResolve({filter:/^(?:@icons-pack|.*\.css$|.*\/tour\/|@assistant-ui\/core|@tanstack|driver\.js|@\/lib\/(?:icons|brand-icon|pixel-icon-registry)|@\/components\/pane-shell|@\/store\/|@\/i18n|@\/components\/(?:onboarding\/|assistant-ui\/directive-text|ui\/(?:fade-scroll|file-type-icon|tooltip)|chat\/widget-shell)|@\/app\/chat\/|@\/lib\/utils$|@nanostores\/|motion\/|.*\/use-prompt-actions\/stop-turn)/}, () => ({path:'chrome', external:true}))
     }}]
   })

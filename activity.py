@@ -11,7 +11,7 @@ from collections import deque
 from pathlib import Path
 
 from .changes import Worktree
-from .progress import Events, Progress, read_end, terminal
+from .progress import Events, Progress, check_label, read_end, terminal
 
 # Worktree observations cannot distinguish two writers. Suppress ambiguous
 # samples for BOTH jobs from the time a second launch overlaps the first.
@@ -85,25 +85,25 @@ class Activity:
 
     def drain(self):
         calls = False
-        checks = []
+        updates = {}
         for event in self.events.drain():
             calls = True
             check = self.progress.record(event, self.tree)
+            # Coalesce a burst of reads/writes. A check finishing in the same
+            # pass replaces its start line; waits don't bury the last finding.
             if check:
-                checks.append(check)
+                updates[self.progress.focus] = check
+            elif event['type'] == 'tool_start':
+                _, label, _, _ = self.progress.current
+                if label and (label != self.last_group or label in updates):
+                    updates[label] = self.progress.headline
+                    self.last_group = label
         if calls:
             self.count = self.progress.calls
-            label = self.progress.focus
             with self.registry._active_subagents_lock:
-                self.record.update(tool_count=self.count, last_tool=label)
-            # A group transition or an actual check outcome, not start AND
-            # finish lines for each read. The roster still counts every call.
-            if checks:
-                self.emit('progress', ' · '.join(checks[-3:]))
-            elif label and label != self.last_group:
-                paths = ', '.join(list(self.progress.paths)[-3:]) if label == 'File inspection' else ''
-                self.emit('progress', label + (': ' + paths if paths else ''))
-            self.last_group = label
+                self.record.update(tool_count=self.count, last_tool=self.progress.headline)
+            if updates:
+                self.emit('progress', ' · '.join(list(updates.values())[-3:]))
             if self.feed:
                 self.feed.update(self.progress)
         return calls
@@ -167,7 +167,10 @@ class Activity:
         except Exception:
             self.emit('complete', 'Freehand live updates unavailable; check freehand_status', status='failed')
             raise _Detached('watch_failed') from None
-        self.emit('complete', f'{self.goal} · {summary} · {self.count} calls', status=status)
+        text = f'{self.goal} · {summary} · {self.count} calls'
+        if self.progress.checks:
+            text += ' · ' + check_label(self.progress.checks[-1])
+        self.emit('complete', text, status=status)
         return status
 
     def discard(self):

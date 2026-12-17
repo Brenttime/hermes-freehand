@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from fhplugin.changes import Worktree
+from fhplugin.changes import Worktree, _describe, safe_path, sensitive
 
 
 @pytest.fixture
@@ -162,16 +162,19 @@ def test_forced_hermes_redactor_can_veto_preview(repo, monkeypatch):
     calls = []
 
     def redact(patch, *, force):
-        calls.append(force)
-        return 'withheld'
+        assert force is True
+        calls.append(patch)
+        return 'withheld' if 'test_negative' in patch or patch == 'blocked.py' else patch
 
     monkeypatch.setitem(sys.modules, 'agent.redact', SimpleNamespace(redact_sensitive_text=redact))
     root, git = repo
     tree = Worktree(root, git('rev-parse', 'HEAD'))
-    (root / 'safe.py').write_text('sensitive per host policy\n')
+    source = '    def test_negative_raises_value_error(self):\n        pass\n'
+    (root / 'safe.py').write_text(source)
+    (root / 'blocked.py').write_text('pass\n')
     change, = tree.observe()
-    assert change.label() == 'created safe.py +1 -0 (redacted)' and change.diff is None
-    assert calls == [True]
+    assert change.label() == 'created safe.py +2 -0 (redacted)' and change.diff is None
+    assert 'blocked.py' in calls and '\n' + source in calls
 
 
 def test_no_partial_or_ambiguous_inline_stats(repo):
@@ -184,3 +187,23 @@ def test_no_partial_or_ambiguous_inline_stats(repo):
     assert changes['many.txt'].added == 1900 and changes['many.txt'].omitted == 'large'
     assert changes['header.txt'].added == 1 and changes['header.txt'].omitted == 'unsupported'
     assert not any(c.diff for c in changes.values()) and 'hidden' not in str(changes)
+
+
+def test_only_plain_python_test_declarations_exempt_from_length():
+    name = 'test_negative_raises_value_error'
+    declaration = f'    def {name}(self):\n'
+    source = declaration + '        pass\n'
+    assert declaration in _describe('test_grove.py', None, source.encode()).diff
+    assert declaration in _describe('test_grove.py', source.encode(), None).diff
+    assert sensitive(source) and not safe_path(name + '.py')
+    assert _describe('example.txt', None, source.encode()).omitted == 'redacted'
+    for unsafe in [f'x = "{name}"', f'# {declaration}', declaration.rstrip() + ' # comment',
+                   f'def {name}(x="value"):', 'def test_github_pat_raises_value_error(self):',
+                   'def test_missing_api_key_raises_value_error(self):',
+                   'def test_raises_password_format_error(self):',
+                   'def test_opaque_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(self):',
+                   source + 'x = "' + 'a' * 32 + '"', source + 'token = "abc"',
+                   source + 'x = "https://example.org"', source + 'x = "ghp_abcdef"']:
+        for old, new in [(source, unsafe), (unsafe, source)]:
+            change = _describe('test_grove.py', old.encode(), new.encode())
+            assert change.diff is None and change.omitted == 'redacted'

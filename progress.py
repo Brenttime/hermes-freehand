@@ -9,8 +9,8 @@ from pathlib import Path
 
 from .changes import sensitive
 
-_EXIT = re.compile(r'\[exit (-?\d{1,4}), (\d{1,8}(?:\.\d{1,3})?)s\]\s*$')
-_TIMEOUT = re.compile(r'\[killed after (\d{1,8})s timeout\]\s*$')
+_EXIT = re.compile(r'(?:^|\n)\[exit (-?\d{1,4}), (\d{1,8}(?:\.\d{1,3})?)s\]\s*$')
+_TIMEOUT = re.compile(r'(?:^|\n)\[killed after (\d{1,8})s timeout\]\s*$')
 
 
 class Events:
@@ -68,61 +68,29 @@ def terminal(end):
 # pipelines, string literals, `pytest || true`, etc.).
 _CHECK = re.compile(
     r'^(?:(?:uv run(?: --with pytest)?|poetry run|npx) )?'
-    r'(?:(?:python3?(?:\.\d+)?) -m )?'
+    r'(?:python3?(?:\.\d+)? (?:-[Bu] )*-m )?'
     r'(pytest|unittest|tox|vitest|jest|ruff|mypy|flake8|black|eslint|tsc|'
     r'(?:npm|pnpm|yarn|bun|cargo|go|make|gradle|mvn|dotnet|deno)(?: run)? (?:test|build|check|lint|fmt))(?= |$)')
-_READ = {'sed', 'head', 'tail', 'rg', 'grep', 'cat', 'ls', 'find', 'wc', 'read'}
+_READ = {'sed', 'head', 'tail', 'rg', 'grep', 'cat', 'ls', 'find', 'wc', 'read', 'pwd'}
+_GIT = {'diff', 'status', 'log', 'show', 'commit', 'add', 'ls-files'}
+# Only inspect a literal introducer, never the body or subsequent commands.
+_HEREDOC = re.compile(r"(?:cat\s*>>?\s*(?P<file>[\w./-]+)|apply_patch|(?P<script>python3? -))"
+                      r"\s*<<\s*(?P<quote>['\"]?)[A-Za-z_]\w*(?P=quote)$")
+_UNITTEST = re.compile(
+    r'(?:^|\n)Ran (\d{1,7} tests?) in \d{1,8}(?:\.\d{1,9})?s\r?\n\r?\n'
+    r'((?:OK|FAILED)(?: \((?:failures|errors|skipped|expected failures|unexpected successes)=\d{1,7}'
+    r'(?:, (?:failures|errors|skipped|expected failures|unexpected successes)=\d{1,7}){0,4}\))?)$')
 _COUNTS = re.compile(r'(?:^|\n)[ =]*(\d{1,7} (?:passed|failed|skipped|errors?|xfailed|xpassed)'
                      r'(?:, \d{1,7} (?:passed|failed|skipped|errors?|xfailed|xpassed|warnings?))*)'
                      r'(?: in [\d.]+s)?[ =]*\s*$')
 
 
-def operation(event, tree=None):
-    """Return (group, fixed label, validated local targets)."""
-    other = ('other', 'Other operations', [])
-    args = event.get('args')
-    if not isinstance(args, dict):
-        return other
-    name = event.get('name')
-    cwd = tree.root if tree else None
-    if name in ('read', 'write', 'edit', 'apply_patch'):
-        words = [name, args.get('path') or '']
-    else:
-        cmd = args.get('command')
-        if name != 'bash' or not isinstance(cmd, str) or len(cmd) > 2048:
-            return other
-        try:
-            cmd = cmd.strip()
-            if cmd.startswith('cd ') and '&&' in cmd:
-                prefix, cmd = cmd.split('&&', 1)
-                cd = shlex.split(prefix)
-                if len(cd) != 2 or re.search(r'[;&|`$<>\n]', prefix):
-                    return other
-                if cwd:
-                    cwd = cwd / cd[1]
-            if re.search(r'[;&|`$<>\n()]', cmd):
-                return other
-            words = shlex.split(cmd)
-        except ValueError:
-            return other
-        if not words:
-            return other
-        if words[0] == 'git' and len(words) > 1 and words[1] in ('diff', 'status', 'log', 'show', 'commit', 'add'):
-            return 'git', 'git ' + words[1], []
-    if check := _CHECK.match(' '.join(words) if name == 'bash' else ''):
-        group, label = 'checks', check[1]
-    elif words[0] in _READ and '-i' not in words:
-        group, label = 'inspection', 'File inspection'
-    elif words[0] in ('apply_patch', 'write', 'edit'):
-        group, label = 'editing', 'Edit requests'
-    else:
-        return other
+def _targets(tree, cwd, operands):
+    # Only actual visible files; never describe missing/ignored paths from
+    # shell text. A newly created file can still appear via Worktree.observe.
     paths = []
     if tree:
-        # Only report real safe file operands. Don't disclose search patterns,
-        # sed expressions, options, URLs, private/ignored names or missing paths.
-        skip = 2 if words[0] in ('rg', 'grep', 'sed') else 1
-        for word in reversed(words[skip:][-3:]):
+        for word in reversed(operands[-3:]):
             if not isinstance(word, str) or word.startswith('-'):
                 break
             path = cwd / word
@@ -132,17 +100,91 @@ def operation(event, tree=None):
             if not tree.visible_file(target):
                 break
             paths.append(target)
-    return group, label, paths
+    return paths[::-1]
 
 
-def outcome(event):
+def operation(event, tree=None):
+    """Return (group, fixed label, validated local targets)."""
+    other = ('other', None, [])
+    args = event.get('args')
+    if not isinstance(args, dict):
+        return other
+    name = event.get('name')
+    cwd = tree.root if tree else None
+    if name in ('read', 'write', 'edit', 'apply_patch'):
+        paths = _targets(tree, cwd, [args.get('path')])
+        return ('inspection', 'File inspection', paths) if name == 'read' else ('editing', 'Edit requests', paths)
+    cmd = args.get('command')
+    if name != 'bash' or not isinstance(cmd, str):
+        return other
+    line, multiline, _ = cmd.strip().partition('\n')
+    if not line or len(line) > 2048:
+        return other
+    try:
+        if line.startswith('cd ') and '&&' in line:
+            prefix, line = line.split('&&', 1)
+            cd = shlex.split(prefix)
+            if len(cd) != 2 or re.search(r'[;&|`$<>#]', prefix):
+                return other
+            if cwd:
+                cwd = cwd / cd[1]
+            line = line.strip()
+        # Remote programs and scripts are opaque. Never attribute a compound
+        # command's exit (or a string inside a script) to a particular check.
+        if line.startswith('ssh '):
+            return 'remote', 'Remote command', []
+        if line.startswith(('scp ', 'rsync ')):
+            return 'transfer', 'File transfer', []
+        if multiline and (doc := _HEREDOC.fullmatch(line)):
+            if doc['script']:
+                return 'scripts', 'Python script', []
+            return 'editing', 'Edit requests', _targets(tree, cwd, [doc['file']])
+        if multiline or re.search(r'[;&|`$<>#()]', line):
+            # Mixed inspection batches: describe only the leading operation.
+            if re.match(r'git (?:status|diff|show|log|ls-files)\b', line):
+                return 'git', 'Git inspection', []
+            if re.match(r'(?:cat|ls|rg|grep) ', line) and not re.search(r'[<>]', line):
+                return 'inspection', 'File inspection', []
+            return other
+        words = shlex.split(line)
+    except ValueError:
+        return other
+    if not words:
+        return other
+    if words[0] == 'git' and len(words) > 1 and words[1] in _GIT:
+        return 'git', 'git ' + words[1], []
+    if re.fullmatch(r'sleep \d+(?:\.\d+)?s?', line):
+        return 'waiting', None, []
+    if check := _CHECK.match(line):
+        # Even a real filename could be an option value (-k, --token, ...).
+        operands = words[len(check[0].split()):]
+        if any(w.startswith('-') and w not in ('-q', '-v', '-vv', '--verbose', '--quiet') for w in operands):
+            operands = []
+        return 'checks', check[1], _targets(tree, cwd, operands)
+    if words[0] in _READ and '-i' not in words:
+        # Never display the search pattern or sed program as a path.
+        operands = words[1:]
+        if words[0] in ('rg', 'grep', 'sed'):
+            if operands and operands[0] == '-n':
+                operands = operands[1:]
+            operands = operands[1:] if operands and not operands[0].startswith('-') else []
+        return 'inspection', 'File inspection', _targets(tree, cwd, operands)
+    if words[0] in ('apply_patch', 'write', 'edit'):
+        return 'editing', 'Edit requests', _targets(tree, cwd, words[1:])
+    return other
+
+
+def outcome(event, check=None):
     result = event.get('result')
     if isinstance(result, str):
         if killed := _TIMEOUT.search(result):
             return {'timeout_seconds': int(killed[1])}
         if match := _EXIT.search(result):
             row = {'exit_code': int(match[1]), 'seconds': float(match[2])}
-            if counts := _COUNTS.search(result[:match.start()].rstrip()[-512:]):
+            tail = result[:match.start()].rstrip()[-512:]
+            if check == 'unittest' and (unit := _UNITTEST.search(tail)):
+                row['reported_counts'] = f'Ran {unit[1]} · {unit[2]}'
+            elif check != 'unittest' and (counts := _COUNTS.search(tail)):
                 row['reported_counts'] = counts[1][:120]
             return row
     return {'ok': event['ok']} if isinstance(event.get('ok'), bool) else {}
@@ -163,9 +205,16 @@ class Progress:
         self.calls = self.resumes = 0
         self.groups = Counter()
         self.paths = deque(maxlen=6)
+        self.focus_paths = deque(maxlen=3)
         self.checks = deque(maxlen=5)
         self.current = self.focus = None
         self.failures = 0
+
+    @property
+    def headline(self):
+        if self.focus_paths:
+            return self.focus + ': ' + ', '.join(self.focus_paths)
+        return self.focus
 
     def record(self, event, tree=None):
         if event['type'] == 'tool_start':
@@ -173,8 +222,13 @@ class Progress:
             group, label, paths = operation(event, tree)
             self.groups[group] += 1
             self.current = (group, label, event.get('name'), paths)
-            self.focus = label
+            # Count waits and unknown calls without displacing useful activity.
+            if label and label != self.focus:
+                self.focus = label
+                self.focus_paths.clear()
             for path in paths:
+                if path not in self.focus_paths:
+                    self.focus_paths.append(path)
                 if path not in self.paths:
                     self.paths.append(path)
         elif event['type'] == 'tool_end' and self.current:
@@ -182,7 +236,7 @@ class Progress:
             self.current = None
             if event.get('name', name) != name:
                 return
-            row = outcome(event)
+            row = outcome(event, label)
             if row.get('exit_code') or row.get('ok') is False or 'timeout_seconds' in row:
                 self.failures += 1
             if group == 'checks':
@@ -194,7 +248,7 @@ class Progress:
                 self.resumes += 1
 
     def snapshot(self):
-        return dict(tool_calls=self.calls, groups=dict(self.groups), latest_activity=self.focus,
+        return dict(tool_calls=self.calls, groups=dict(self.groups), latest_activity=self.headline,
                     in_progress=self.current is not None, recent_files=list(self.paths),
                     checks=list(self.checks), nonzero_or_timeout=self.failures, turn_limits=self.resumes)
 
