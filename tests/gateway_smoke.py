@@ -14,7 +14,7 @@ def setup(root):
     home = root / 'hermes-test-home'
     plugin = home / 'plugins/freehand'
     plugin.mkdir(parents=True)
-    for name in ('__init__.py', 'activity.py', 'changes.py', 'plugin.yaml', 'runner.sh'):
+    for name in ('__init__.py', 'activity.py', 'changes.py', 'progress.py', 'follow.py', 'plugin.yaml', 'runner.sh'):
         shutil.copyfile(Path(__file__).resolve().parents[1] / name, plugin / name)
     # Even the fallback launcher must never reach a service or run Freehand.
     tools = root / '.local/bin'
@@ -44,7 +44,7 @@ plugins:
 tools:
   tool_search:
     enabled: true
-    defer: [freehand_run]
+    defer: [freehand_run, freehand_follow]
 ''')
     repo = root / 'repo'
     repo.mkdir()
@@ -54,7 +54,7 @@ tools:
                     'commit', '-q', '--allow-empty', '-m', 'start'], check=True)
 
 
-def model_transport(results):
+def model_transport(results, plan):
     """Only replace HTTP. The real model client parses the SSE and drives both completions."""
     import httpx
 
@@ -67,11 +67,15 @@ def model_transport(results):
         last = data['messages'][-1]
         if last['role'] == 'tool':
             results.append(json.loads(last['content']))
-        elif tools:
-            assert 'tool_call' in tools and 'freehand_run' not in tools, tools
-            args = {'name': 'freehand_run', 'arguments': {'task': 'hidden task', 'workdir': os.getcwd()}}
-            call = {'name': 'tool_call', 'arguments': json.dumps(args)}
-            reply.update(content=None, tool_calls=[{'index': 0, 'id': 'fixture', 'type': 'function', 'function': call}])
+        if tools and plan:
+            assert 'tool_call' in tools and 'freehand_run' not in tools and 'freehand_follow' not in tools, tools
+            name, params = plan.pop(0)
+            if callable(params):
+                params = params()
+            call = {'name': 'tool_call', 'arguments': json.dumps({'name': name, 'arguments': params})}
+            # Exercise actual intermediate narration between run and follow.
+            reply['content'] = '**Status:** Checking the fix.' if last['role'] == 'tool' else None
+            reply['tool_calls'] = [{'index': 0, 'id': f'fixture{len(results)}', 'type': 'function', 'function': call}]
         finish = 'tool_calls' if 'tool_calls' in reply else 'stop'
         response = {'id': 'x', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'local-fixture',
                     'choices': [{'index': 0, 'delta': reply, 'finish_reason': finish}]}
@@ -89,7 +93,8 @@ async def wait(predicate):
 
 async def probe(root):
     results, launches, frames = [], [], []
-    model_transport(results)
+    plan = []
+    model_transport(results, plan)
     from agent.subagent_lifecycle import get_active_subagent_parent
     from gateway.run import GatewayRunner
     from gateway.session_authority import initialize_session_authority
@@ -107,6 +112,13 @@ async def probe(root):
 
     def launch(args, **kw):
         launches.append((args, get_active_subagent_parent()))
+        if len(launches) == 2:
+            # Fast job: everything happens inside terminal dispatch.
+            job = Path(args['command'].split()[-1])
+            Path('quick.py').write_text('x = 2\ny = 3\n')
+            (job / 'end.json').write_text('{"status":"done","exit_code":0,"summary":"Updated quick.py."}')
+        elif len(launches) == 3:
+            Path('quick.py').write_text('x = 3\ny = 3\n')
         return '{"session_id":"fixture"}'
 
     registry.get_entry('terminal').handler = launch  # leave ctx.dispatch_tool and nested dispatch intact
@@ -134,10 +146,12 @@ async def probe(root):
 
     try:
         sid = await create('owner')
+        params = {'task': 'hidden task', 'workdir': os.getcwd(), 'wait_seconds': 1}
+        plan.append(('freehand_run', params))
         await rpc('prompt.submit', session_id=sid, input_id='input', text='run the fixture')
         await wait(lambda: any(f['type'] == 'message.complete' for f in frames) and sid not in authority.executing)
         (args, parent), = launches
-        assert args['background'] and args['notify'] and args['command'].startswith('systemd-run ')
+        assert args['background'] and not args['notify'] and args['command'].startswith('systemd-run ')
         assert not (root / 'unexpected-launch').exists()
         assert isinstance(parent, AIAgent) and authority.agent(SessionRef('default', sid)) is parent
         assert sid not in authority.adopted
@@ -162,16 +176,16 @@ async def probe(root):
         with (job / 'events.jsonl').open('w') as f:
             f.write('{"type":"tool_start","name":"bash","args":{"command":"pytest -q --token=hidden"}}\n')
             f.flush()
-            await wait(lambda: any(e['type'] == 'subagent.tool' for e in frames[start:]))
+            await wait(lambda: any(e['type'] == 'subagent.progress' for e in frames[start:]))
             Path('post_turn.py').write_text('x = 1\n')
             await wait(lambda: 'post_turn.py +1 -0' in str(frames[start:]))
-            f.write('{"type":"tool_end","result":"hidden 2 passed [exit 0, 0.4s]"}\n')
+            f.write('{"type":"tool_end","result":"hidden\\n2 passed\\n[exit 0, 0.4s]"}\n')
         await wait(lambda: '2 passed' in str(frames[start:]))
         await asyncio.sleep(5.1)  # beyond Desktop's reconciliation interval
         row, = (await rpc('subagent.list', session_id=sid))['subagents']
         assert row['subagent_id'] == child and row['tool_count'] == 1 and not row['accepting_steer']
         tail = await rpc('subagent.tail', session_id=sid, subagent_id=child)
-        assert tail['available'] and 'post_turn.py +1 -0' in tail['text'] and 'pytest -q' in tail['text']
+        assert tail['available'] and 'post_turn.py +1 -0' in tail['text'] and 'pytest' in tail['text']
         assert not (await rpc('subagent.list', session_id=other))['subagents']
         assert not (await rpc('subagent.tail', session_id=other, subagent_id=child))['available']
         diagnostic = job / 'live_activity.json'
@@ -187,7 +201,66 @@ async def probe(root):
         assert all(x not in diagnostic.read_text() for x in (sid, job.name, 'post_turn.py', 'pytest', str(root)))
         assert not (await rpc('subagent.list', session_id=sid))['subagents'] and not tails[0].exists()
         assert json.loads(diagnostic.read_text())['reason'] == 'completed'
-        print('OK: post-turn command, file delta, result, roster, private tail, second-chat isolation and cleanup')
+        assert result['continue_follow'] and result['mode'] == 'foreground'
+        assert not any(e['type'] == 'tool.complete' and e['payload'].get('inline_diff') for e in frames)
+        print('OK: post-turn grouped check, file delta, roster, private tail, second-chat isolation and cleanup')
+
+        async def prompt(owner, text, *calls):
+            start = len(frames)
+            count = len(results)
+            plan.extend(calls)
+            await rpc('prompt.submit', session_id=owner, input_id=text, text=text)
+            await wait(lambda: any(f['type'] == 'message.complete' for f in frames[start:])
+                       and owner not in authority.executing)
+            assert not plan and len(results) == count + len(calls), (plan, results[count:])
+            return [e for e in frames[start:] if e.get('session_id') == owner]
+
+        def edits(events):
+            return [f for f in events if f['type'] == 'tool.complete' and f['payload'].get('inline_diff')]
+
+        follow = ('freehand_follow', {'job_id': job.name, 'wait_seconds': 1})
+        assert not edits(await prompt(other, 'other', follow)) and not results[-1]['success']
+        backlog = await prompt(sid, 'follow', follow)
+        assert len(edits(backlog)) == 1, (results[-1], [e['type'] for e in backlog])
+        assert results[-1]['progress']['checks'][0]['reported_counts'] == '2 passed'
+        assert not edits(await prompt(sid, 'again', follow))
+        assert results[-1]['projected'] == 1 and results[-1]['state'] == 'completed'
+        print('OK: owner-only deferred follow in a new generation, completed backlog delivered once')
+        Path('quick.py').write_text('x = 1\n')
+        fast = await prompt(sid, 'fast', ('freehand_run', params))
+        assert len(edits(fast)) == 1 and results[-1]['agent_public_summary'] == 'Updated quick.py.', results[-1]
+        assert results[-1]['state'] == 'completed' and not results[-1]['continue_follow']
+        history = await rpc('session.history', session_id=sid)
+        assert 'freehand-observed:' not in str(history)
+
+        def finish():
+            assert results[-1]['continue_follow'] and results[-1]['pending'] == 1 and not results[-1]['projected'], results[-1]
+            current = root / 'jobs' / results[-1]['job_id']
+            Path('quick.py').write_text('x = 4\ny = 3\nz = 1\n')
+            (current / 'end.json').write_text('{"status":"done","exit_code":0,"summary":"Ready for review."}')
+            return {'job_id': current.name}
+
+        multi = await prompt(sid, 'windows', ('freehand_run', params), ('freehand_follow', finish))
+        assert results[-1]['state'] == 'completed' and results[-1]['projected'] == 2, results[-1]
+        assert len(edits(multi)) == 2
+        for turn in (backlog, fast, multi):
+            assert turn.index(edits(turn)[-1]) < next(i for i, e in enumerate(turn) if e['type'] == 'message.complete')
+            assert not any(e['type'] == 'tool.start' and e['payload']['name'] == 'edit_file' for e in turn)
+            for e in edits(turn):
+                p = e['payload']
+                assert e.get('execution_generation') and p['name'] == 'edit_file' and p['args']['observation_only']
+                assert p['tool_id'].startswith('freehand-observed:') and 'Freehand' in p['inline_diff']
+        assert len(launches) == 3 and all(not a['notify'] for a, _ in launches)
+        print('OK: fast completion and same-turn deferred follow, generation-stamped edit projections, no relaunch')
+        if len(sys.argv) > 1:
+            Path(sys.argv[1]).write_text(json.dumps(dict(fast=fast, multi=multi, backlog=backlog, history=history)))
+        await prompt(sid, 'background', ('freehand_run', dict(params, mode='async')))
+        assert len(launches) == 4 and launches[-1][0]['notify'] and results[-1]['mode'] == 'async'
+        bg = root / 'jobs' / results[-1]['job_id']
+        (bg / 'end.json').write_text('{"status":"done","exit_code":0}')
+        await wait(lambda: json.loads((bg / 'live_activity.json').read_text())['reason'] == 'completed')
+        assert not (root / 'unexpected-launch').exists()
+        print('OK: async opt-out with notice')
     finally:
         await conn.close()
 

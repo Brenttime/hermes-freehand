@@ -1,15 +1,16 @@
 name: freehand
-version: 0.2.0
+version: 0.3.0
 description: >
-  Run coding tasks in the Freehand harness (microsoft/FreeHand) as durable background
+  Run coding tasks in the Freehand harness (microsoft/FreeHand) as durable
   jobs. freehand_run starts a job on the calling agent's own model and effort, under a
-  systemd user unit so gateway restarts can't kill it; a completion notice re-enters the
-  chat. Desktop shows live tool activity and observed file changes.
-  freehand_status / freehand_result / freehand_stop inspect and control jobs.
+  systemd user unit so gateway restarts can't kill it; Desktop follows in bounded windows in the
+  chat. Use mode=async for background notifications.
+  freehand_follow / freehand_status / freehand_result / freehand_stop inspect and control jobs.
 author: Totoro (Hermes Agent)
 homepage: https://github.com/Brenttime/hermes-freehand
 provides_tools:
   - freehand_run
+  - freehand_follow
   - freehand_status
   - freehand_result
   - freehand_stop

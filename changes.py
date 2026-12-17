@@ -6,13 +6,14 @@ import os
 import re
 import stat
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 # Only a small working set is retained, in the watcher, never in job state.
 _MAX_FILE = 128 * 1024
 _MAX_PATHS = 512
 _MAX_BYTES = 16 * 1024 * 1024
-_MAX_PREVIEW = 640
+_MAX_PATCH = 24 * 1024
 
 _PRIVATE = re.compile(
     r"(?i)secret|password|passwd|passphrase|credential|authorization|bearer|cookie|"
@@ -24,55 +25,80 @@ _PRIVATE = re.compile(
 _PRIVATE_PATH = re.compile(
     r"(?i)(?:^|/)(?:\.git|\.ssh|\.aws|\.gnupg|\.freehand|\.hermes|\.netrc|\.npmrc|\.pypirc|"
     r"\.docker|auth\.json|\.htpasswd|\.git-credentials|\.kube|\.env[^/]*|id_(?:rsa|dsa|ecdsa|ed25519)[^/]*)(?:/|$)|"
-    r"\.(?:pem|key|p12|pfx|jks|kdbx|env|crt|der|sqlite|db)$"
+    r"(?:^|/)(?:events\.jsonl|run\.err|transcript\.json|prompt\.txt|end\.json|env)$|"
+    r"\.(?:pem|key|p12|pfx|jks|kdbx|env|crt|der|sqlite|db|log|jsonl)$"
 )
 
 
 def _safe_path(path: str) -> bool:
-    return (0 < len(path) <= 240 and path.isprintable() and not path.startswith(('/', ':'))
+    return (0 < len(path) <= 240 and path.isprintable() and path.strip() == path and not path.startswith(('/', ':', '-'))
+            and not re.search(r'[\\<>`$|;{}\[\]?!#]', path)
             and not set(path.split('/')).intersection(('', '.', '..'))
             and not _PRIVATE_PATH.search(path) and not any(_PRIVATE.search(p) for p in path.split('/')))
 
 
-def _preview(diff: list[str], before: str, after: str) -> str:
-    # Suppress the entire patch, not just a matching line: the secret could be
-    # on the next line of a multi-line block. Check BEFORE truncating.
-    if _PRIVATE.search(before) or _PRIVATE.search(after):
-        return '[diff redacted]'
-    patch = '\n'.join(diff[:10])
+def sensitive(text: str) -> bool:
+    if _PRIVATE.search(text):
+        return True
     try:
         from agent.redact import redact_sensitive_text
     except ImportError:
-        pass  # conservative built-in checks above on standalone / older hosts
-    else:
-        try:
-            if redact_sensitive_text(patch, force=True) != patch:
-                return '[diff redacted]'
-        except Exception:
-            return '[diff redacted]'
-    if len(diff) > 10 or len(patch) > _MAX_PREVIEW:
-        patch = patch[:_MAX_PREVIEW - 2] + '\n…'
-    return patch
+        return False
+    try:
+        return redact_sensitive_text(text, force=True) != text
+    except Exception:
+        return True
 
 
-def _describe(path: str, old: bytes | None, new: bytes | None) -> str:
+@dataclass(frozen=True)
+class Change:
+    path: str
+    kind: str
+    added: int | None = None
+    removed: int | None = None
+    diff: str | None = None
+    omitted: str | None = None
+
+    def label(self):
+        title = f'{self.kind} {self.path}'
+        if self.added is not None:
+            title += f' +{self.added} -{self.removed}'
+        return title + (f' ({self.omitted})' if self.omitted else '')
+
+    def stats(self):
+        return {k: v for k, v in vars(self).items() if k != 'diff' and v is not None}
+
+
+def _describe(path: str, old: bytes | None, new: bytes | None) -> Change:
     kind = 'created' if old is None else 'deleted' if new is None else 'edited'
-    title = f'{kind} {path}'
     try:
         before, after = [(data or b'').decode() for data in (old, new)]
     except UnicodeDecodeError:
-        return title + ' (binary)'
+        return Change(path, kind, omitted='binary')
+    if re.search(r'\r(?!\n)', before) or re.search(r'\r(?!\n)', after):
+        return Change(path, kind, omitted='unsupported')
     if any(not c.isprintable() and c not in '\r\n\t' for c in before + after):
-        return title + ' (binary)'
+        return Change(path, kind, omitted='binary')
     a, b = before.splitlines(keepends=True), after.splitlines(keepends=True)
     if max(len(a), len(b)) > 5000:
-        return title + ' (large)'
-    # Zero context: never include adjacent, pre-existing changes. Count full
-    # hunks, not the shortened preview, and exclude the two diff headers.
-    diff = [line.rstrip('\r\n') for line in difflib.unified_diff(a, b, n=0)][2:]
-    added = sum(line.startswith('+') for line in diff)
-    removed = sum(line.startswith('-') for line in diff)
-    return f'{title} +{added} -{removed}\n{_preview(diff, before, after)}'.rstrip()
+        return Change(path, kind, omitted='large')
+    # Never send a truncated diff: Desktop counts actual +/- lines. It
+    # mistakes content beginning with ++ or -- for a header. Fall back to
+    # accurate structured stats for these too. Check BOTH complete files.
+    lines = list(difflib.unified_diff(a, b, 'a/' + path, 'b/' + path, n=0))
+    added = sum(line.startswith('+') for line in lines[2:])
+    removed = sum(line.startswith('-') for line in lines[2:])
+    patch = ''.join(line if line.endswith('\n') else line + '\n\\ No newline at end of file\n'
+                    for line in lines)
+    if not lines or any(line.startswith(('+++', '---')) for line in lines[2:]):
+        reason = 'unsupported'
+    elif len(patch.encode()) > _MAX_PATCH:
+        reason = 'large'
+    elif sensitive(before + '\n' + after):
+        reason = 'redacted'
+    else:
+        return Change(path, kind, added, removed, patch)
+    return Change(path, kind, added, removed, omitted=reason)
 
 
 def _read(root: Path, path: str) -> bytes | None:
@@ -156,6 +182,13 @@ class Worktree:
                 return False
         return True
 
+    def visible_file(self, path):
+        try:
+            return (self._candidate(path) and path not in self.skip and _read(self.root, path) is not None
+                    and not self._git('check-ignore', '--no-index', '--', path))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+
     def _paths(self) -> set[str]:
         names = self._git('ls-files', '-z', '--others', '--exclude-standard', '--', '.')
         if self.base:
@@ -176,7 +209,7 @@ class Worktree:
             self.skip.update(os.fsdecode(p) for p in ignored.split(b'\0') if p)
         return paths - self.skip
 
-    def observe(self, initial=False) -> list[tuple[str, str]]:
+    def observe(self, initial=False) -> list[Change]:
         changes = []
         for path in sorted(self._paths()):
             try:
@@ -191,5 +224,5 @@ class Worktree:
             self.last[path] = new
             self.size = size
             if not initial and old != new:
-                changes.append((path, _describe(path, old, new)))
+                changes.append(_describe(path, old, new))
         return changes

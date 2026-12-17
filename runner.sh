@@ -34,7 +34,7 @@ out = {"status": res.get("status", "error" if rc else "unknown"), "exit_code": r
 with open(f"{j}/end.tmp", "w") as f:
     json.dump(out, f, indent=1)
 os.replace(f"{j}/end.tmp", f"{j}/end.json")
+if out["status"] not in ("done", "completed", "replied", "error", "stopped_max_turns", "stopped_max_cost", "stopped_usage_limit", "stopped_refusal"): out["status"] = "unknown"
 print(f"FREEHAND JOB {j.rsplit('/',1)[-1]} finished: status={out['status']} exit={rc} resumes={n}")
-print((out["summary"] or "")[:1500])
 EOF
 exit $rc

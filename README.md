@@ -1,83 +1,86 @@
-# hermes-freehand
+# Freehand for Hermes
 
-A [Hermes Agent](https://hermes-agent.nousresearch.com/) plugin that hands coding work to
-[Freehand](https://github.com/microsoft/FreeHand), Microsoft's minimal coding harness, as **durable background
-jobs** — instead of a skill that tells the model which shell commands to type.
+Run a [Freehand](https://github.com/microsoft/FreeHand) coding job from Hermes.
+Ordinary Desktop jobs stay in the conversation. All jobs still run under durable
+`systemd --user` units and can outlive the gateway. Use a trusted Git worktree.
 
-| Tool | What it does |
-|---|---|
-| `freehand_run(task, workdir)` | Starts a Freehand job on the **calling agent's own model, provider and reasoning effort**, under a `systemd --user` unit (survives gateway restarts). No turn/cost budget by default: it auto-resumes on Freehand's per-run turn cap. Desktop shows live activity; a completion notice comes back into the chat. |
-| `freehand_status(job_id?)` | Live progress (tool calls, last command, last message), or a list of recent jobs. |
-| `freehand_result(job_id)` | Final status, summary, token usage, and the git diff/commits since the job started. |
-| `freehand_stop(job_id)` | Stops a job; partial work stays in the workdir. |
+| Tool | Behavior |
+| --- | --- |
+| `freehand_run(task, workdir)` | Start **one** job on the caller's model, provider and effort. On supported Desktop, wait for up to `wait_seconds` (default 12, clamped to 1–25). |
+| `freehand_follow(job_id)` | Another bounded wait in the originating live Desktop session. No new job. Also drains a fast/completed job. |
+| `freehand_run(..., mode="async")` | Explicit background job: return ID, request the normal terminal completion notice, end the turn. Also the fallback off Desktop. |
+| `freehand_status(job_id?)` | State, grouped activity and recent check outcomes, or recent jobs. No command log. |
+| `freehand_result(job_id)` | End status, usage, filtered public `end.summary`, grouped activity and tracked Git counts vs starting commit (can include pre-existing work). |
+| `freehand_stop(job_id)` | Stop the unit, including between follow calls. |
 
-Optional `model` / `provider` / `effort` arguments override the mirroring (`provider: "freehand-default"` uses
-whatever `~/.freehand/config.json` says).
+Optional `model`, `provider` and `effort` override mirroring; `provider="freehand-default"`
+uses Freehand's own config. `max_resumes` controls continuation at Freehand's turn cap.
 
-## Live activity in Hermes Desktop
+## What appears in Desktop
 
-Launch with `freehand_run` and **end the parent turn**. Open the originating chat’s
-**Subagents** section in the composer or the Agents panel. The **Freehand · <job_id>**
-row shows the latest operation; expand it for recent activity and a plain-text
-transcript with file previews. For example:
+The **calling Hermes** writes ordinary assistant Markdown. The tool instructions and
+[bundled workflow](skills/freehand/SKILL.md) ask it to report focus, evidence, check
+outcomes and known acceptance criteria between windows, then finish in chat. These
+are model decisions, not text injected by a daemon. Follow while `continue_follow`
+is true, not by rerunning the task. A tool window bounds the wait, not the model's
+whole turn, launch, Git I/O or job duration. If ending early, keep the ID: foreground
+requests **no** terminal notice. Follow in a later active turn of the same live
+session or use status/result after restart. Async asks for one notice; if terminal
+is unavailable the direct systemd fallback cannot notify.
 
-```text
-Freehand #3 pytest -q tests: OK (exit 0, 0.8s) · 2 passed
-Freehand · edited src/app.py +1 -1
-@@ -2 +2 @@
--return old
-+return new
-```
+The Subagents row is secondary. It groups inspections and checks, shows safe paths
+and sampled deltas, and can continue after settlement while its owner is attached.
+It does not send chat tools after settlement. The diagnostic `live_activity` describes
+this watcher, not whether a card was rendered. The legacy TUI bridge stays async.
+Unsupported hosts or missing in-process hooks don't prevent durable launch.
 
-This is a view of the existing job, not another Hermes model call. No polling by the
-agent is needed. Use `freehand_stop` to stop the unit; the live row’s interrupt
-control also requests a stop. Steering is not supported. The live row retires on
-completion, failure or stop. The normal terminal completion notice and
-`freehand_status` / `freehand_result` are independent of this view.
+### Native card and its limits
 
-### How it works and limits
+Verified against Hermes `2e0157dd930` (in-process GUI gateway). The actual
+`TurnRunner.progress_callback` is not a file edit channel. Ordinary start/complete
+callbacks also have tool-execution, snapshot and/or API semantics. Instead, a
+foreground handler checks the GUI policy, exact adopted parent, live session object,
+authority and executing generation, then uses the gateway's local completion payload
+builder and `publish_execution` fence. A completed **observation** uses the viewer's
+`edit_file` presentation alias, absolute path, `observation_only`, Freehand job ID,
+unique observation ID and attributed `inline_diff`. No `tool.start`, mutation,
+replay of commands, model-visible fake tool call, invented assistant message or
+history write. Desktop may label the collapsed viewer part generically as an edit.
+This uses version-specific Hermes internals, not a stable plugin card API.
 
-- `freehand_run` and `freehand_status(job_id)` report `live_activity.attached`
-  or a `reason` (e.g. `no_parent`, `stale_turn`, `session_detached`, `completed`).
-  Each job’s `live_activity.json` is one overwritten diagnostic snapshot with
-  fixed labels, flags, counts and an `updated` timestamp, not an event log. It
-  records the last observed state, not proof of delivery to a connected screen.
-  A stale timestamp can indicate a stopped gateway. Attachment failure does not
-  cancel the durable job.
-- On the default gateway (`tui_gateway.ws` → `SessionAuthority`), the plugin
-  binds the local turn’s progress callback only after verifying its executing
-  generation and exact adopted agent. It registers a read-only child linked to
-  that parent by weak reference. Hermes checks this ancestry for **both**
-  post-turn events and `subagent.list` / `subagent.tail`. Standalone TUI
-  ownership is checked separately. Neither path guesses from focus or a
-  durable session ID.
-- A daemon thread tails `events.jsonl` through resumes, checks for a lost unit
-  and drains the log and worktree again on `end.json`. Desktop reconciles the
-  roster every 5 s. The bounded private `activity.txt` is removed on teardown.
-  This needs a compatible **in-process** plugin and gateway (tested with Hermes
-  `2e0157dd930`). The unit survives a gateway restart, not the watcher. Losing
-  the original session or parent can end the feed; rows are not chat history.
-- `tool_start` shows recognized command names/subcommands and selected flags only;
-  an unfamiliar command may just say `bash`. `tool_end` reports Freehand’s exit or
-  timeout footer and numeric test counts when available, not arbitrary stdout.
-  No prompt, reasoning, model text, raw shell arguments, stderr or result summary
-  is forwarded to the live row. The completion notice, local job logs and explicit
-  inspection tools retain their separate, more detailed output; keep them private.
-- The observer samples Git paths under `workdir` on tool activity and about every
-  1.5 s. It compares with the **pre-dispatch working bytes** (including existing
-  staged, unstaged and untracked work), using the initial commit for clean paths.
-  A quick edit + commit stays visible. Later edits are relative to the previous
-  sample. It reports observations, **not authorship**: intermediate edits between
-  samples can coalesce or disappear. Use separate worktrees for independent jobs.
-  Overlapping watched directories in one plugin instance suppress file reporting;
-  other processes’ simultaneous edits cannot reliably be distinguished.
-- Git-ignored paths, sensitive names, links and non-regular files are excluded.
-  Text snippets use zero context and are withheld on secret indicators or Hermes
-  redaction matches. Detection is conservative, not a guarantee for arbitrary
-  unlabeled data. Previews are limited to 10 lines / 640 characters, up to 12 files
-  per sample. Binary or long files may show metadata only. Large sets (>512 candidate
-  paths, >128 KiB/file or >16 MiB retained), failed Git reads and non-Git directories
-  may omit file updates. Command progress still works.
+- Desktop's `SettledChangedFiles` in `assistant-message.tsx` reads only the last,
+  non-running message's parts. `changed-files.ts` accepts only file-edit tool names
+  and sums inline +/- lines by path. Interim prose can split messages. Report
+  structured observations live, but drain eligible diffs together in the **finishing**
+  run/follow call, after the final sample. Repeating follow doesn't double them.
+  Later assistant boundaries or a new user turn can hide the card. The native
+  Review action looks at the actual workspace, which may differ after a commit.
+- **Not persisted on history reload.** `session.history` contains the genuine
+  deferred run/follow calls and replies, not extra viewer projections. Reloading from
+  that history loses the widget. Persistent parity would need a core path to store
+  attributed external edits and hydrate them as message parts. There's no safe
+  plugin-only way to force placement on arbitrary later messages either.
+- The feed is in-process, owner-scoped and single-consumer. Completed feeds expire
+  on access after 15 minutes (at most 32 retained); restart, replacement, detachment,
+  dropped events or missing follow may leave no card. Check `pending`, `projected`
+  (published, **not** proof of paint), `omitted`, `worktree`, `watcher_reason` and
+  `warning`. The queue caps at 64 patches / 256 KiB per job. No diff spool in job state.
+- Git sampling starts **before** dispatch, including dirty and untracked bytes. Counts
+  are observed transitions, not necessarily the net patch or proof of authorship.
+  Rapid write/revert can be missed; external writers can be included. Use separate
+  worktrees: overlapping plugin watchers disable further sampling. Non-Git, links,
+  ignored/private paths, unstable/large files, binary or suspect content may yield
+  only stats or nothing. Limits include 512 paths, 128 KiB/file, 16 MiB retained
+  baseline, 5,000 lines and 24 KiB per inline patch. No truncated patches with
+  misleading counts. Only displayable text deltas can yield green/red stats.
+- Tools return bounded activity buckets, validated operands, recent check exit codes
+  and strictly parsed count suffixes where available, not shell commands or output.
+  A `cd … && pytest` exit describes the command as a whole. No invented findings.
+  Only successful final public summaries are eligible; they are **untrusted claims**,
+  bounded and filtered. No reasoning/text stream, stderr, private prompt or raw
+  JSONL in the activity view. Redaction is heuristic. Use only repositories and
+  profiles where showing source in local chat and sharing tool results with the
+  caller is acceptable. Existing job management tools remain profile-level.
 
 ## Requirements
 
@@ -129,19 +132,13 @@ hermes -p <profile> plugins install Brenttime/hermes-freehand --enable
 
 Start a **new** session — tools load at session start. Check: `hermes tools list | grep freehand`.
 
-## Getting your agent to use it
+## Activating a local change
 
-Tools are always in the agent's tool list, so it can call them unprompted. To make it the default for coding,
-paste this to your Hermes agent (or drop [`skills/freehand/SKILL.md`](skills/freehand/SKILL.md) into
-`~/.hermes/skills/autonomous-ai-agents/freehand/`):
-
-> Install the Freehand plugin for yourself: make sure `freehand` is installed (`uv tool install freehand-ai`, or
-> `freehand-patch/install-freehand.sh` from that repo if you run on GitHub Copilot), run `hermes plugins install Brenttime/hermes-freehand --enable`, and copy
-> `skills/freehand/SKILL.md` from that repo into your skills as `autonomous-ai-agents/freehand`. From now on, use
-> `freehand_run` for coding tasks (builds, fixes, refactors) on your own model, end your turn after launching, and use
-> `freehand_result` when the completion notice arrives.
-
-Then, in a new session: *"Use freehand_run to add a --verbose flag to ~/projects/foo and commit it."*
+This checkout alone does not update a running gateway. When safe, deploy the updated
+plugin directory (including `progress.py` and `follow.py`) and refresh any copied
+`SKILL.md` in the intended profile. Reload the plugin host in a maintenance window
+and start a new Desktop session. Check that `freehand_follow` is available, including
+through tool search. Old running units do not acquire a foreground feed retroactively.
 
 ## Files
 
@@ -156,26 +153,26 @@ trust, or run it in a container (see Freehand's `docs/container.md`).
 
 ## Development
 
-```bash
-uv run --with pytest python -m pytest -q tests
-hermes plugins validate .
-```
-
-Optional installed-gateway check. Use Hermes’ active Python (not a stale
-checkout `venv`). For a PM-managed installation:
+Use an existing environment with pytest. The integration pair additionally needs
+the installed gateway Python and local pnpm cache (esbuild, React, React DOM and
+jsdom). No network, running gateway, UI session, model or Freehand job required.
 
 ```bash
+python -m pytest -q tests
 H="$HOME/.hermes/hermes-agent"
 V=$(PYTHONPATH="$H" python3 -B -c 'import sys; from pathlib import Path; from pm.environments import committed_venv; print(committed_venv(Path(sys.argv[1])))' "$H")
-PYTHONPATH="$H" "$V/bin/python" -B tests/gateway_smoke.py
+F=$(mktemp)
+PYTHONPATH="$H" "$V/bin/python" -B tests/gateway_smoke.py "$F" && HERMES_SRC="$H" node tests/desktop.cjs "$F"
+rm -f "$F"
 ```
 
-This runs in a separate process with temporary `HOME`, `HERMES_HOME` and Git
-repo under `TMPDIR`. It loads the directory plugin, sends `session.create` and
-`prompt.submit` through the Desktop WebSocket dispatcher, and runs a real
-`AIAgent` with deterministic HTTP responses requesting deferred `tool_call`.
-Only the terminal launch is stubbed in the tool chain. It checks post-turn
-command and file updates, roster refresh, private tail, second-chat isolation
-and cleanup. No graphical UI, external model, Freehand job or service is needed.
+The smoke uses temporary homes/repo, real WebSocket dispatcher, session authority,
+AIAgent and deferred `tool_call`, deterministic HTTP responses and a terminal stub.
+The JS test bundles the installed `useMessageStream`, runtime conversion, settled
+selector, parser, `ChangedFilesCard` and `DiffCount` without editing Hermes. It
+feeds captured frames through `message.complete`, tests DOM text, color classes,
+button targets and actual `session.history` hydration. A headless shell supplies
+assistant-ui state, UI services, motion/icons, labels and action spies. This isn't
+an Electron screenshot or an end-to-end test of the Review pane.
 
 MIT licensed.

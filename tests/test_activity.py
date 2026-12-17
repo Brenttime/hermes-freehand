@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 import fhplugin as plugin
-from fhplugin import activity
+from fhplugin import activity, progress
 
 
 def wait(predicate):
@@ -42,14 +42,17 @@ def test_incremental_malformed_partial_large_and_resumed(tmp_path):
 
 
 def test_command_allowlist_and_real_json_footers():
-    cmd = 'uv run --with pytest python -m pytest -q tests --token=hidden && cat /private/file'
-    assert activity.operation({'name': 'bash', 'args': {'command': cmd}}) == 'uv run --with pytest python -m pytest -q tests → cat'
-    assert activity.operation({'name': 'bash', 'args': {'command': 'cat > .env <<EOF\nhidden\nEOF'}}) == 'cat'
-    assert activity.operation({'name': 'hidden'}) == 'tool'
-    assert 'hidden' not in activity.outcome({'result': 'hidden'})
-    assert 'failed (exit 1' in activity.outcome({'result': 'hidden\n[exit 1, 0.1s]'})
-    assert 'timeout' in activity.outcome({'result': '[killed after 30s timeout]'})
-    assert 'failed' == activity.outcome({'ok': False})
+    def operation(cmd):
+        return progress.operation({'name': 'bash', 'args': {'command': cmd}})[:2]
+
+    assert operation('cd /tmp && uv run --with pytest python -m pytest -q tests') == ('checks', 'pytest')
+    for cmd in ('pytest -q && cat /private/file', 'cat > .env <<EOF\nhidden\nEOF', 'pytest || true',
+                "echo 'pytest'", 'cd /tmp; pytest', 'echo hi | pytest', 'pytest > output'):
+        assert operation(cmd) == ('other', 'Other operations')
+    assert progress.outcome({'result': 'hidden'}) == {}
+    assert progress.outcome({'result': 'hidden\n[exit 1, 0.1s]'}) == {'exit_code': 1, 'seconds': .1}
+    assert progress.outcome({'result': '[killed after 30s timeout]'}) == {'timeout_seconds': 30}
+    assert progress.outcome({'ok': False}) == {'ok': False}
 
 
 @pytest.mark.parametrize('status,code,expected', [
@@ -113,11 +116,11 @@ def test_durable_launch_live_updates_after_return_and_stop(gateway):
     tail = Path(records[sid]['agent']._live_transcript_path)
     write(job, {'type': 'reasoning', 'delta': 'hidden'}, {'type': 'text', 'delta': 'hidden'},
           {'type': 'tool_start', 'name': 'bash', 'args': {'command': 'pytest -q tests --key=hidden'}})
-    wait(lambda: any(kind == 'subagent.tool' for kind, *_ in events))
+    wait(lambda: 'pytest' in str(events))
     (work / 'active.py').write_text('active = True\n')
     wait(lambda: 'active.py +1 -0' in str(events))  # independent of tool_end/status/result
     write(job, {'type': 'tool_end', 'name': 'bash', 'result': 'hidden\n2 failed, 1 passed\n[exit 1, 0.8s]'})
-    wait(lambda: 'failed (exit 1' in str(events))
+    wait(lambda: 'pytest: exit 1' in str(events))
     assert '2 failed, 1 passed' in tail.read_text()
     assert 'hidden' not in tail.read_text() + str(events)
     assert events[-1][2]['files_written'] == ['active.py']
@@ -173,7 +176,8 @@ def test_non_desktop_fallback_and_unowned_callback(gateway, tmp_path):
     args = {'task': 'do something', 'workdir': str(tmp_path), 'provider': 'default'}
     for caller, reason in ((parent, 'no_tui_owner'), (SimpleNamespace(), 'no_progress_callback')):
         response = json.loads(plugin.handle_run(args, parent_agent=caller))
-        assert response['success'] and 'notice' in response['note']
+        assert response['success'] and response['mode'] == 'async' and 'notice' in response['note']
+        assert plugin._CTX.dispatch_tool.call_args.args[1]['notify'] is True
         live = response['live_activity']
         assert not live['attached'] and live['reason'] == reason
         assert live == json.loads(plugin.handle_status({'job_id': response['job_id']}))['live_activity']
@@ -277,3 +281,25 @@ def test_gateway_requires_exact_turn_and_live_owner(monkeypatch):
     assert not attached()
     with pytest.raises(activity._Detached, match='session_detached'):
         publish('subagent.progress')
+
+
+def test_inspection_wall_collapses_to_one_group_and_real_paths(gateway):
+    launch, records, _ = gateway
+    job, repo, events = launch('grouped')
+    (repo / 'parser.py').write_text('visible')
+    (repo / '.env').write_text('private')
+    for i in range(48):
+        cmd = f"cd {repo} && sed -n '1,4p' " + ('parser.py' if i != 3 else '.env')
+        write(job, {'type': 'tool_start', 'name': 'bash', 'args': {'command': cmd}})
+        write(job, {'type': 'tool_end', 'name': 'bash', 'result': 'hidden\n[exit 0, 0.0s]'})
+        if i == 4:
+            wait(lambda: 'File inspection' in str(events))
+    write(job, {'type': 'tool_start', 'name': 'bash', 'args': {'command': 'python -m pytest -q parser.py'}})
+    write(job, {'type': 'tool_end', 'name': 'bash', 'result': 'hidden\n4 passed in 1.2s\n[exit 0, 1.3s]'})
+    (job / 'end.json').write_text('{"status":"done","exit_code":0}')
+    wait(lambda: not records)
+    text = ' '.join(e[1] for e in events)
+    assert 'File inspection: parser.py' in text and text.count('File inspection') == 1
+    assert 'pytest: exit 0 · 4 passed' in text
+    assert not any(s in text for s in (' sed ', 'cd ', '#48', '.env', 'hidden', 'OK (exit'))
+    assert events[-1][2]['tool_count'] == 49

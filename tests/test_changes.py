@@ -36,17 +36,17 @@ def test_dirty_baseline_commit_repeated_changes_and_revert(repo):
     (root / 'new.txt').write_text('one\ntwo\n')
     git('add', '.')
     git('commit', '-qm', 'all before first sample')
-    changes = dict(tree.observe())
+    changes = {c.path: c for c in tree.observe()}
     assert changes.keys() == {'a file.py', 'new.txt'}
-    assert 'edited a file.py +1 -1' in changes['a file.py']
-    assert '-second\n+third' in changes['a file.py']
+    assert 'edited a file.py +1 -1' in changes['a file.py'].label()
+    assert '-second\n+third' in changes['a file.py'].diff
     assert 'unrelated' not in repr(changes)
-    assert 'created new.txt +2 -0' in changes['new.txt']
+    assert 'created new.txt +2 -0' in changes['new.txt'].label()
     assert not tree.observe()
     file.write_text('unstaged unrelated\nfourth\n')
-    assert '-third\n+fourth' in tree.observe()[0][1]
+    assert '-third\n+fourth' in tree.observe()[0].diff
     (root / 'new.txt').unlink()
-    assert 'deleted new.txt +0 -2' in tree.observe()[0][1]
+    assert 'deleted new.txt +0 -2' in tree.observe()[0].label()
     assert not tree.observe()
 
 
@@ -63,12 +63,12 @@ def test_fixed_head_subdirectory_and_new_untracked_file(repo):
     (root / 'outside.txt').write_text('elsewhere')
     git('commit', '-qam', 'fast')
     (sub / 'brand new').write_text('data')
-    changes = dict(tree.observe())
+    changes = {c.path: c for c in tree.observe()}
     assert set(changes) == {'nested.txt', 'brand new'}
-    assert '-old\n+new' in changes['nested.txt']
-    assert 'created brand new +1 -0' in changes['brand new']
+    assert '-old\n+new' in changes['nested.txt'].diff
+    assert 'created brand new +1 -0' in changes['brand new'].label()
     file.write_text('old\n')
-    assert '-new\n+old' in tree.observe()[0][1]
+    assert '-new\n+old' in tree.observe()[0].diff
 
 
 def test_ignored_forced_add_secret_binary_and_links(repo, tmp_path):
@@ -87,10 +87,10 @@ def test_ignored_forced_add_secret_binary_and_links(repo, tmp_path):
     (root / 'binary.txt').write_bytes(b'private material\0')
     git('add', '-f', '.')
     git('commit', '-qm', 'even ignored now committed')
-    changes = dict(tree.observe())
+    changes = {c.path: c for c in tree.observe()}
     assert set(changes) == {'normal.txt', 'normal2.txt', 'normal3.txt', 'binary.txt'}
     assert 'private material' not in str(changes) and 'sk-private' not in str(changes)
-    assert 'redacted' in changes['normal.txt'] and '(binary)' in changes['binary.txt']
+    assert changes['normal.txt'].omitted == 'redacted' and changes['binary.txt'].omitted == 'binary'
     assert not tree.observe()
 
 
@@ -106,7 +106,7 @@ def test_swapped_directory_does_not_follow_link(repo, tmp_path):
     (tmp_path / 'data').write_text('must not be read')
     nested.symlink_to(tmp_path, target_is_directory=True)
     (root / 'safe').write_text('expected')
-    assert set(dict(tree.observe())) == {'safe'}
+    assert set({c.path: c for c in tree.observe()}) == {'safe'}
     with pytest.raises(ValueError):
         Worktree(nested, None)
 
@@ -117,16 +117,16 @@ def test_bounded_preview_with_full_counts_and_no_follow(repo):
     (root / 'many').write_text('safe text ' * 20 + '\n' + 'new\n' * 200)
     (root / 'huge').write_bytes(b'X' * 150000)
     os.mkfifo(root / 'fifo')
-    changes = dict(tree.observe())
+    changes = {c.path: c for c in tree.observe()}
     assert changes.keys() == {'many'}
-    assert '+201 -0' in changes['many'] and len(changes['many']) < 700 and changes['many'].endswith('…')
+    assert changes['many'].added == 201 and changes['many'].diff.count('\n+new') == 200
 
 
 def test_empty_repository(tmp_path):
     subprocess.check_call(['git', 'init', '-q'], cwd=tmp_path)
     tree = Worktree(tmp_path, None)
     (tmp_path / 'first').write_text('hello\n')
-    assert 'created first +1 -0' in tree.observe()[0][1]
+    assert 'created first +1 -0' in tree.observe()[0].label()
 
 
 def test_ignore_rule_removed_does_not_expose_original_and_long_safe_path(repo):
@@ -139,7 +139,7 @@ def test_ignore_rule_removed_does_not_expose_original_and_long_safe_path(repo):
     file = root / 'components' / 'assistant-ui' / 'tool' / 'progress' / 'safe.ts'
     file.parent.mkdir(parents=True)
     file.write_text('let n = 1;\n')
-    changes = dict(tree.observe())
+    changes = {c.path: c for c in tree.observe()}
     assert 'not ours' not in str(changes)
     assert 'components/assistant-ui/tool/progress/safe.ts' in changes
 
@@ -152,7 +152,7 @@ def test_private_job_state_inside_project_is_never_projected(repo):
     (job / 'events.jsonl').write_text('{"type":"reasoning","delta":"private material"}\n')
     (job / 'env').write_text('private material')
     (root / 'public').write_text('changed')
-    assert set(dict(tree.observe())) == {'public'}
+    assert set({c.path: c for c in tree.observe()}) == {'public'}
 
 
 def test_forced_hermes_redactor_can_veto_preview(repo, monkeypatch):
@@ -169,5 +169,18 @@ def test_forced_hermes_redactor_can_veto_preview(repo, monkeypatch):
     root, git = repo
     tree = Worktree(root, git('rev-parse', 'HEAD'))
     (root / 'safe.py').write_text('sensitive per host policy\n')
-    assert tree.observe() == [('safe.py', 'created safe.py +1 -0\n[diff redacted]')]
+    change, = tree.observe()
+    assert change.label() == 'created safe.py +1 -0 (redacted)' and change.diff is None
     assert calls == [True]
+
+
+def test_no_partial_or_ambiguous_inline_stats(repo):
+    root, git = repo
+    tree = Worktree(root, git('rev-parse', 'HEAD'))
+    (root / 'many.txt').write_text('an ordinary line\n' * 1900)
+    (root / 'header.txt').write_text('++abc\n')
+    (root / 'data.log').write_text('hidden\n')
+    changes = {c.path: c for c in tree.observe()}
+    assert changes['many.txt'].added == 1900 and changes['many.txt'].omitted == 'large'
+    assert changes['header.txt'].added == 1 and changes['header.txt'].omitted == 'unsupported'
+    assert not any(c.diff for c in changes.values()) and 'hidden' not in str(changes)

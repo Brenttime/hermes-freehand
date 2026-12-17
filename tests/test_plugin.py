@@ -83,6 +83,6 @@ fi
                        env={'HOME': str(tmp_path), 'PATH': os.defpath}, capture_output=True,
                        text=True, timeout=10, check=True)
     assert 'FREEHAND JOB job finished: status=done exit=0 resumes=1' in p.stdout
-    assert 'verified' in p.stdout and 'hidden' not in p.stdout
+    assert 'verified' not in p.stdout and 'hidden' not in p.stdout
     assert json.loads((job / 'end.json').read_text())['resumes'] == 1
     assert not (job / 'end.tmp').exists()
