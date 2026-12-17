@@ -73,7 +73,7 @@ def gateway(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, 'agent.subagents', SimpleNamespace(registry=registry))
     monkeypatch.setattr(plugin, 'JOBS', tmp_path / 'jobs')
     monkeypatch.setattr(plugin, 'shutil', SimpleNamespace(which=lambda *a, **kw: 'stub'))
-    monkeypatch.setattr(plugin, 'time', SimpleNamespace(sleep=lambda _: None, strftime=time.strftime))
+    monkeypatch.setattr(plugin, 'time', SimpleNamespace(sleep=lambda _: None, strftime=time.strftime, time=time.time))
     monkeypatch.setattr(plugin, '_state', lambda _: 'running')
     monkeypatch.setattr(plugin, 'subprocess', SimpleNamespace(run=subprocess.run))
     monkeypatch.setattr(plugin, '_CTX', Mock())
@@ -164,15 +164,19 @@ def test_concurrent_jobs_failures_and_session_reuse(gateway):
     write(two, {'type': 'tool_start', 'name': 'bash', 'args': {'command': 'pytest'}})
     wait(lambda: not records)
     assert 'pytest' not in str(b)
+    wait(lambda: json.loads((two / 'live_activity.json').read_text())['reason'] == 'session_detached')
 
 
 def test_non_desktop_fallback_and_unowned_callback(gateway, tmp_path):
     _, records, _ = gateway
     parent = SimpleNamespace(tool_progress_callback=Mock())
     args = {'task': 'do something', 'workdir': str(tmp_path), 'provider': 'default'}
-    for caller in (parent, SimpleNamespace()):
+    for caller, reason in ((parent, 'no_tui_owner'), (SimpleNamespace(), 'no_progress_callback')):
         response = json.loads(plugin.handle_run(args, parent_agent=caller))
         assert response['success'] and 'notice' in response['note']
+        live = response['live_activity']
+        assert not live['attached'] and live['reason'] == reason
+        assert live == json.loads(plugin.handle_status({'job_id': response['job_id']}))['live_activity']
     assert not records and not parent.tool_progress_callback.called
 
 
@@ -199,3 +203,77 @@ def test_lost_unit_finalizes_without_end_file(gateway, monkeypatch):
     wait(lambda: not records)
     assert events[-1][0] == 'subagent.complete' and events[-1][2]['status'] == 'failed'
     assert 'died' in events[-1][1]
+
+
+@pytest.mark.parametrize('stage', ['import', 'prepare', 'thread_start', 'registration', 'callback'])
+def test_activity_failure_does_not_break_job(gateway, tmp_path, monkeypatch, stage):
+    _, records, sessions = gateway
+    fail = Mock(side_effect=RuntimeError('hidden exception data'))
+    parent = SimpleNamespace(tool_progress_callback=fail)
+    sessions['owner'] = {'agent': parent, 'transport': object()}
+    if stage == 'import':
+        monkeypatch.setitem(sys.modules, 'fhplugin.activity', None)
+    elif stage == 'prepare':
+        monkeypatch.setattr(activity, 'prepare', fail)
+    elif stage == 'thread_start':
+        monkeypatch.setattr(plugin, 'threading', SimpleNamespace(Thread=fail))
+    elif stage == 'registration':
+        registry = sys.modules['agent.subagents'].registry
+        monkeypatch.setattr(registry, '_register_subagent', fail)
+    args = {'task': 'hidden task', 'workdir': str(tmp_path), 'provider': 'default'}
+    result = json.loads(plugin.handle_run(args, parent_agent=parent))
+    assert result['success'] and result['state'] == 'running'
+    assert not result['live_activity']['attached'] and result['live_activity']['reason']
+    path = plugin.JOBS / result['job_id'] / 'live_activity.json'
+    wait(lambda: json.loads(path.read_text())['reason'] == stage + '_failed')
+    assert not records and path.stat().st_size < 512
+    assert 'hidden' not in path.read_text() and str(tmp_path) not in path.read_text()
+
+
+def test_watcher_failure_after_start_is_persisted(gateway, monkeypatch):
+    launch, records, _ = gateway
+    job, work, _ = launch('active')
+    path = job / 'live_activity.json'
+    wait(lambda: json.loads(path.read_text())['attached'])
+    monkeypatch.setattr(activity.Events, 'drain', Mock(side_effect=RuntimeError('hidden error')))
+    wait(lambda: json.loads(path.read_text())['reason'] == 'watch_failed')
+    assert not records and not (job / 'end.json').exists()
+    assert not json.loads(path.read_text())['attached']
+    assert path.stat().st_size < 512 and 'hidden' not in path.read_text() and str(work) not in path.read_text()
+
+
+def test_gateway_requires_exact_turn_and_live_owner(monkeypatch):
+    import threading
+
+    class Turn:
+        def progress_callback(self, *args):
+            pass  # emulate TurnRunner swallowing a failed publish
+
+    monkeypatch.setitem(sys.modules, 'gateway.run_turn_runner', SimpleNamespace(TurnRunner=Turn))
+    monkeypatch.setitem(sys.modules, 'gateway.session_contract', SimpleNamespace(SessionRef=lambda p, s: (p, s)))
+    monkeypatch.setitem(sys.modules, 'gateway.config', SimpleNamespace(Platform=SimpleNamespace(LOCAL='local')))
+    parent = object()
+    source = SimpleNamespace(platform='local', chat_id='owner')
+    stream = SimpleNamespace(lock=threading.RLock(), sequence=0)
+    session = SimpleNamespace(source=source, event_stream=stream)
+    authority = SimpleNamespace(sessions={'owner': session}, profile_id='test', agent=lambda ref: parent,
+                                executing={'owner': 2}, adopted={'owner': (2, parent)})
+    turn = Turn()
+    callback = turn.progress_callback
+    turn._ctx = SimpleNamespace(progress_callback=callback, source=source, agent_holder=[parent])
+    turn._approval_owner = (authority, 'owner', 2)
+    with pytest.raises(activity._Detached, match='parent_mismatch'):
+        activity._gateway_binding(turn, callback, object())
+    with pytest.raises(activity._Detached, match='callback_mismatch'):
+        activity._gateway_binding(turn, Turn().progress_callback, parent)
+    publish, attached = activity._gateway_binding(turn, callback, parent)
+    authority.executing.clear()
+    with pytest.raises(activity._Detached, match='stale_turn'):
+        activity._gateway_binding(turn, callback, parent)
+    assert attached()  # original watcher can outlive the executing claim
+    with pytest.raises(activity._Detached, match='event_not_published'):
+        publish('subagent.progress')
+    authority.sessions['owner'] = SimpleNamespace(**vars(session))  # equal, not identical
+    assert not attached()
+    with pytest.raises(activity._Detached, match='session_detached'):
+        publish('subagent.progress')

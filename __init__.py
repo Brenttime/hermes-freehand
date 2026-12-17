@@ -8,6 +8,7 @@ freehand_stop   stop a running job
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -15,7 +16,6 @@ import subprocess
 import threading
 import time
 import uuid
-from contextlib import suppress
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -91,6 +91,29 @@ def _unit(job_id: str) -> str:
     return f"freehand-{job_id}"
 
 
+class _LiveActivity:
+    """One atomic snapshot, including when the optional watcher cannot load.
+
+    Only fixed labels, flags, counts and time. Never exception text, session
+    identifiers, tool data or the contents of the temporary transcript.
+    """
+    def __init__(self, job):
+        self.path = job / 'live_activity.json'
+        self.snapshot = {'attached': False, 'reason': 'starting'}
+
+    def update(self, **fields):
+        data = {**self.snapshot, **fields, 'updated': int(time.time())}
+        try:
+            tmp = self.path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(data))
+            tmp.replace(self.path)
+        except OSError:
+            if not data.get('write_failed'):
+                logging.getLogger(__name__).warning('Cannot write Freehand live activity diagnostic')
+            data['write_failed'] = True
+        self.snapshot = data
+
+
 def _state(job_id: str) -> str:
     j = JOBS / job_id
     if (j / "end.json").exists():
@@ -148,7 +171,7 @@ RUN_SCHEMA = {
         "survives gateway restarts). Use this for coding work: builds, fixes, refactors, harness tests. "
         "Freehand runs on YOUR current model and reasoning effort unless the user named another. "
         "No turn/cost budget by default (auto-resumes on Freehand's per-run turn cap). "
-        "Returns a job_id at once; Desktop shows live Freehand activity. A completion notice arrives in chat when it ends. "
+        "Returns job_id and live_activity (attached to Desktop or a reason). A completion notice arrives in chat when it ends. "
         "Give a self-contained task: Freehand knows nothing of this conversation. "
         "Point it at a git repo or worktree; it has no sandbox."),
     "parameters": {
@@ -206,11 +229,16 @@ def handle_run(args: dict, task_id: str | None = None, session_id: str | None = 
         "created": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, indent=1))
     # Sample before dispatch: terminal may finish a whole edit + commit before
     # it returns. Presentation failures must never affect durable execution.
+    live = _LiveActivity(j)
     activity = None
-    with suppress(Exception):
+    try:
         from .activity import prepare
         activity = prepare(j, parent_agent, wd, head if rc == 0 else None,
-                           lambda: handle_stop({"job_id": job_id}))
+                           lambda: handle_stop({"job_id": job_id}), live)
+    except ImportError:
+        live.update(reason='import_failed')
+    except Exception:
+        live.update(reason='prepare_failed')
     cmd = (f"systemd-run --user --collect --wait --quiet --unit={_unit(job_id)} "
            f"--property=KillMode=mixed bash {shlex.quote(str(HERE / 'runner.sh'))} {shlex.quote(str(j))}")
     launched = False
@@ -229,11 +257,13 @@ def handle_run(args: dict, task_id: str | None = None, session_id: str | None = 
         subprocess.Popen(["bash", "-c", cmd], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if activity:
-        with suppress(Exception):
+        try:
             threading.Thread(target=activity.run, args=(_state,), name=_unit(job_id), daemon=True).start()
+        except Exception:
+            live.update(reason='thread_start_failed')
     time.sleep(1.5)
     return _ok(job_id=job_id, unit=_unit(job_id), model=desc, workdir=wd, state=_state(job_id),
-               git=rc == 0, note=launch_note,
+               git=rc == 0, note=launch_note, live_activity=live.snapshot,
                hint="Check with freehand_status(job_id); end your turn instead of polling.")
 
 
@@ -252,7 +282,12 @@ def handle_status(args: dict, **_) -> str:
         if not j:
             return _err(f"no job {jid}")
         meta = json.loads((j / "meta.json").read_text())
-        return _ok(job_id=jid, state=_state(jid), model=meta["model"], workdir=meta["workdir"], **_progress(j))
+        try:
+            live = json.loads((j / "live_activity.json").read_text())
+        except (OSError, ValueError):
+            live = None  # jobs predating the watcher diagnostic
+        return _ok(job_id=jid, state=_state(jid), model=meta["model"], workdir=meta["workdir"],
+                   live_activity=live, **_progress(j))
     if not JOBS.is_dir():
         return _ok(jobs=[])
     rows = []

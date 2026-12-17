@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import re
 import sys
@@ -14,8 +13,6 @@ from collections import deque
 from pathlib import Path
 
 from .changes import Worktree
-
-log = logging.getLogger(__name__)
 
 # Worktree observations cannot distinguish two writers. Suppress ambiguous
 # samples for BOTH jobs from the time a second launch overlaps the first.
@@ -119,15 +116,21 @@ def terminal(end):
     return 'failed', f'{reason} (exit {code})' if type(code) is int else reason
 
 
+class _Detached(Exception):
+    """Fixed, non-sensitive reason for ending the live view only."""
+
+
 class Activity:
     """Read-only roster entry, not a child AIAgent. Only interrupt is supported."""
-    def __init__(self, job, callback, registry, owner, stop, tree):
+    def __init__(self, job, callback, registry, owner, attached, stop, tree, live):
         self.job = job
         self.sid = 'freehand-' + job.name
         self.goal = 'Freehand · ' + job.name
         self.callback = callback
         self.registry = registry
         self.owner = owner
+        self.attached = attached
+        self.live = live
         self.stop = stop
         self.tree = tree
         if tree is not None:
@@ -147,15 +150,7 @@ class Activity:
     def interrupt(self):
         threading.Thread(target=self.stop, daemon=True).start()
 
-    def attached(self):
-        session = self.owner['owner_session_record']
-        server = sys.modules.get('tui_gateway.server')
-        return (server is not None and server._sessions.get(self.owner['owner_session_id']) is session
-                and not session.get('_finalized') and session.get('transport') is not None)
-
     def emit(self, kind, text, *, tool=None, status='running'):
-        if not self.attached():
-            return
         self.lines.append(text)
         # The Desktop row folds whitespace and clips progress at 220 chars.
         # subagent.tail renders the same safe, bounded snippets as plain text.
@@ -165,17 +160,21 @@ class Activity:
             tmp.write_text('\n'.join(self.lines)[-12000:] + '\n')
             os.replace(tmp, path)
         except OSError:
-            pass
+            self.live.update(tail_write_failed=True)
         extra = {}
         if kind == 'complete':
             extra.update(summary=text, duration_seconds=max(0, time.time() - self.started))
         if not self.attached():
-            return
+            raise _Detached('session_detached')
         try:
             self.callback('subagent.' + kind, tool, text[:660], subagent_id=self.sid, goal=self.goal,
                           depth=0, tool_count=self.count, status=status, files_written=list(self.files), **extra)
+        except _Detached:
+            raise
         except Exception:
-            log.debug('Freehand progress callback unavailable')
+            raise _Detached('callback_failed') from None
+        self.live.update(attached=True, reason=None, last_event=kind, tool_calls=self.count,
+                         worktree=self.tree is not None)
 
     def drain(self):
         calls = False
@@ -201,6 +200,7 @@ class Activity:
         try:
             changes = tree.observe()
         except Exception:
+            self.live.update(scan_failed=True)
             return  # transient Git errors must not terminate command progress
         if self.tree is not tree:  # another job started during the scan
             return
@@ -234,15 +234,32 @@ class Activity:
                     end = {'status': 'died'}
                 missing = died
                 next_health = now + (1 if missing else 5)
+                self.live.update(worktree=self.tree is not None)
             if self.drain() or end is not None or now >= next_scan:
                 self.changes()
                 next_scan = now + 1.5
             if end is not None:
                 return terminal(end)
             time.sleep(.3)
+        raise _Detached('session_detached')
+
+    def project(self, state):
+        self.emit('start', self.goal)
+        try:
+            status, summary = self.watch(state)
+        except _Detached:
+            raise
+        except Exception:
+            self.emit('complete', 'Freehand live updates unavailable; check freehand_status', status='failed')
+            raise _Detached('watch_failed') from None
+        self.emit('complete', f'{self.goal} · {summary} · {self.count} calls', status=status)
+        return status
 
     def run(self, state):
+        reason = 'interrupted'
         try:
+            if not self.attached():
+                raise _Detached('session_detached')
             with tempfile.TemporaryDirectory(prefix='freehand-activity-') as tmp:
                 self._live_transcript_path = str(Path(tmp) / 'activity.txt')
                 # Desktop reconciles with subagent.list every 5s. An event-only
@@ -250,44 +267,117 @@ class Activity:
                 record = dict(self.owner, subagent_id=self.sid, goal=self.goal, goal_preview=self.goal,
                               status='running', started_at=self.started, tool_count=0, depth=0,
                               accepting_steer=False, agent=self)
-                self.registry._register_subagent(record)
+                try:
+                    self.registry._register_subagent(record)
+                except Exception:
+                    raise _Detached('registration_failed') from None
                 try:
                     self.record = record
-                    self.emit('start', self.goal)
-                    try:
-                        result = self.watch(state)
-                    except Exception:
-                        result = ('failed', 'live updates unavailable; check freehand_status')
-                    if result:
-                        status, reason = result
-                        self.emit('complete', f'{self.goal} · {reason} · {self.count} calls', status=status)
+                    reason = self.project(state)
                 finally:
                     self.record = None  # do not retain the owner or baseline in a reference cycle
                     self.registry._unregister_subagent(self.sid, agent=self)
+        except _Detached as exc:
+            reason = str(exc)
         except Exception:
-            log.debug('Freehand live activity unavailable')
+            reason = 'watcher_failed'
         finally:
+            self.live.update(attached=False, reason=reason)
             with _active_lock:
                 _active.discard(self)
 
 
-def prepare(job: Path, parent, workdir, head, stop):
-    """Capture authority on the dispatch thread, not in the detached watcher.
-    A durable agent session_id or a focused chat is NOT a UI routing key.
+def _gateway_binding(turn, callback, parent):
+    """Default gateway: prove the executing claim once, then pin its live owner.
+
+    The agent's callback can be rebound next turn. Keep this TurnRunner's
+    callback: after settlement it and subagent.list/tail require registry
+    ancestry, not the legacy TUI transport fields.
     """
+    from gateway.config import Platform
+    from gateway.session_contract import SessionRef
+    from gateway.run_turn_runner import TurnRunner
+
+    if (not isinstance(turn, TurnRunner) or callback.__func__ is not TurnRunner.progress_callback
+            or turn._ctx.progress_callback is not callback):
+        raise _Detached('callback_mismatch')
+    owner = turn._approval_owner
+    if not owner or turn._ctx.source.platform != Platform.LOCAL:
+        raise _Detached('not_local_viewer')
+    authority, sid, generation = owner
+    session = authority.sessions.get(sid)
+    if session is None or turn._ctx.source.chat_id != sid or session.source.platform != Platform.LOCAL:
+        raise _Detached('session_mismatch')
+    stream = session.event_stream
+    with stream.lock:
+        adopted, agent = authority.adopted.get(sid, (None, None))
+        if generation is None or adopted != generation or authority.executing.get(sid) != generation:
+            raise _Detached('stale_turn')
+        if agent is not parent or turn._ctx.agent_holder[0] is not parent:
+            raise _Detached('parent_mismatch')
+
+    ref = SessionRef(authority.profile_id, sid)
+
+    def attached():
+        return (turn._approval_owner is owner and authority.sessions.get(sid) is session
+                and turn._ctx.agent_holder[0] is parent and authority.agent(ref) is parent)
+
+    def publish(*args, **kwargs):
+        # TurnRunner swallows viewer errors. A successful native publish always
+        # advances this stream synchronously, even when no socket is listening.
+        with stream.lock:
+            if authority.sessions.get(sid) is not session:
+                raise _Detached('session_detached')
+            before = stream.sequence
+            callback(*args, **kwargs)
+            if stream.sequence == before:
+                raise _Detached('event_not_published')
+
+    return publish, attached
+
+
+def _tui_binding(parent):
     server = sys.modules.get('tui_gateway.server')
-    callback = getattr(parent, 'tool_progress_callback', None)
-    if server is None or not callable(callback):
-        return None
+    if server is None:
+        raise _Detached('no_ui_gateway')
     from gateway.session_context import get_session_env
-    from agent.subagents import registry
     sid = get_session_env('HERMES_UI_SESSION_ID', '')
     transport, session = server._current_session_steer_authority(sid)
     if not session or session.get('agent') is not parent or transport is None:
-        return None
+        raise _Detached('no_tui_owner')
+
+    def attached():
+        return (server._sessions.get(sid) is session and session.get('agent') is parent
+                and not session.get('_finalized') and session.get('transport') is not None)
+
     owner = dict(owner_session_id=sid, owner_transport=transport, owner_session_record=session)
+    return owner, attached
+
+
+def prepare(job: Path, parent, workdir, head, stop, live):
+    """Capture authority on the dispatch thread. Never route by durable ID or focus."""
+    callback = getattr(parent, 'tool_progress_callback', None)
+    if not callable(callback):
+        return live.update(reason='no_parent' if parent is None else 'no_progress_callback')
+    from agent.subagents import registry
+    turn = getattr(callback, '__self__', None)
+    gateway = hasattr(turn, '_approval_owner')
+    try:
+        if gateway:
+            callback, attached = _gateway_binding(turn, callback, parent)
+            owner = {}
+        else:
+            owner, attached = _tui_binding(parent)
+        if not attached():
+            raise _Detached('session_detached')
+    except _Detached as exc:
+        return live.update(reason=str(exc))
     try:
         tree = Worktree(workdir, head, job)
     except Exception:
         tree = None
-    return Activity(job, callback, registry, owner, stop, tree)
+    activity = Activity(job, callback, registry, owner, attached, stop, tree, live)
+    if gateway:
+        activity._delegate_parent_ref = weakref.ref(parent)
+    live.update(route='gateway' if gateway else 'tui', worktree=activity.tree is not None)
+    return activity

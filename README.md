@@ -37,24 +37,26 @@ completion, failure or stop. The normal terminal completion notice and
 
 ### How it works and limits
 
-- The plugin captures the calling agent’s `tool_progress_callback` and the gateway’s
-  **runtime** session/transport ownership at launch. A daemon thread tails the job’s
-  `events.jsonl` through resumes, checks for a lost unit and drains the log and
-  worktree once more when `end.json` appears. It never guesses a chat from the
-  focused window, job metadata or durable session ID.
-- `tui_gateway/tool_progress.py` routes `subagent.start/tool/progress/complete` to
-  the session even with ordinary tool progress disabled. Desktop retires ordinary
-  tool progress at turn end. Its `gateway-event/tools.ts` projects native subagent
-  events into `store/subagents.ts` independently of the assistant bubble. The
-  plugin also registers the job with Hermes’ in-process subagent registry:
-  `use-subagent-snapshot.ts` would otherwise prune it at the next `subagent.list`
-  refresh (5 s). `subagent.tail` serves a bounded private temporary transcript,
-  removed at teardown. No fake assistant messages, child sessions or core edits.
-- This live view needs a compatible gateway in the launching process (tested with
-  Hermes `2e0157dd930`). Without it, the regular job tools still work. The **unit**
-  survives a gateway restart, not the live watcher. Closing/replacing the session
-  can end the feed; Desktop also suppresses mid-flight updates on an explicitly
-  interrupted turn. Rows are not permanent chat history.
+- `freehand_run` and `freehand_status(job_id)` report `live_activity.attached`
+  or a `reason` (e.g. `no_parent`, `stale_turn`, `session_detached`, `completed`).
+  Each job’s `live_activity.json` is one overwritten diagnostic snapshot with
+  fixed labels, flags, counts and an `updated` timestamp, not an event log. It
+  records the last observed state, not proof of delivery to a connected screen.
+  A stale timestamp can indicate a stopped gateway. Attachment failure does not
+  cancel the durable job.
+- On the default gateway (`tui_gateway.ws` → `SessionAuthority`), the plugin
+  binds the local turn’s progress callback only after verifying its executing
+  generation and exact adopted agent. It registers a read-only child linked to
+  that parent by weak reference. Hermes checks this ancestry for **both**
+  post-turn events and `subagent.list` / `subagent.tail`. Standalone TUI
+  ownership is checked separately. Neither path guesses from focus or a
+  durable session ID.
+- A daemon thread tails `events.jsonl` through resumes, checks for a lost unit
+  and drains the log and worktree again on `end.json`. Desktop reconciles the
+  roster every 5 s. The bounded private `activity.txt` is removed on teardown.
+  This needs a compatible **in-process** plugin and gateway (tested with Hermes
+  `2e0157dd930`). The unit survives a gateway restart, not the watcher. Losing
+  the original session or parent can end the feed; rows are not chat history.
 - `tool_start` shows recognized command names/subcommands and selected flags only;
   an unfamiliar command may just say `bash`. `tool_end` reports Freehand’s exit or
   timeout footer and numeric test counts when available, not arbitrary stdout.
@@ -159,17 +161,21 @@ uv run --with pytest python -m pytest -q tests
 hermes plugins validate .
 ```
 
-Optional isolated gateway integration check (no Freehand/model run, service or live
-chat required). Use an installed Hermes checkout and its Python environment:
+Optional installed-gateway check. Use Hermes’ active Python (not a stale
+checkout `venv`). For a PM-managed installation:
 
 ```bash
 H="$HOME/.hermes/hermes-agent"
-HERMES_DISABLE_LAZY_INSTALLS=1 PYTHONPATH="$H" "$H/venv/bin/python" -B tests/gateway_smoke.py
+V=$(PYTHONPATH="$H" python3 -B -c 'import sys; from pathlib import Path; from pm.environments import committed_venv; print(committed_venv(Path(sys.argv[1])))' "$H")
+PYTHONPATH="$H" "$V/bin/python" -B tests/gateway_smoke.py
 ```
 
-This uses a temporary Hermes home and Git repo, a fixture launcher and an in-memory
-transport. It exercises the installed `_agent_cbs` → `_on_tool_progress` → event
-path **after** `message.complete`, then `subagent.list` and `subagent.tail` across
-Desktop’s refresh interval and roster cleanup. It does not open the graphical UI.
+This runs in a separate process with temporary `HOME`, `HERMES_HOME` and Git
+repo under `TMPDIR`. It loads the directory plugin, sends `session.create` and
+`prompt.submit` through the Desktop WebSocket dispatcher, and runs a real
+`AIAgent` with deterministic HTTP responses requesting deferred `tool_call`.
+Only the terminal launch is stubbed in the tool chain. It checks post-turn
+command and file updates, roster refresh, private tail, second-chat isolation
+and cleanup. No graphical UI, external model, Freehand job or service is needed.
 
 MIT licensed.
