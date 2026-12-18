@@ -4,6 +4,10 @@ Run a [Freehand](https://github.com/microsoft/FreeHand) coding job from Hermes.
 Ordinary Desktop jobs stay in the conversation. All jobs still run under durable
 `systemd --user` units and can outlive the gateway. Use a trusted Git worktree.
 
+**Set up an agent:** [Requirements](#requirements) → [Install](#install) →
+[Make Freehand the default coding workflow](#make-freehand-the-default-coding-workflow) →
+[Verify a real handoff](#verify-a-real-handoff).
+
 | Tool | Behavior |
 | --- | --- |
 | `freehand_run(task, workdir)` | Start **one** job on the caller's model, provider and effort. On supported Desktop, wait for up to `wait_seconds` (default 12, clamped to 1–25). |
@@ -139,13 +143,95 @@ Skip all this if you don't use Copilot.
 
 ## Install
 
+Installing the plugin gives an agent the tools. **It does not tell the agent to
+choose them over its own editor.** Configure each profile that should use Freehand.
+First check the [requirements](#requirements), then run:
+
 ```bash
-hermes plugins install Brenttime/hermes-freehand --enable
-# per extra profile:
-hermes -p <profile> plugins install Brenttime/hermes-freehand --enable
+hermes profile list
+profile=default  # or an existing profile ID, e.g. coder
+hermes -p "$profile" plugins install Brenttime/hermes-freehand --enable
 ```
 
-Start a **new** session — tools load at session start. Check: `hermes tools list | grep freehand`.
+If already installed, use `hermes -p "$profile" plugins enable freehand` instead.
+Check registration and tool access separately:
+
+```bash
+hermes -p "$profile" plugins doctor freehand --ci
+hermes -p "$profile" tools list --platform cli | grep -i freehand
+hermes -p "$profile" tools list --platform discord | grep -i freehand  # if used
+```
+
+Expect five registered tools and `enabled` on the platform you use. If a platform
+is missing the toolset, run `hermes -p "$profile" tools enable --platform cli freehand`
+(replace `cli` with `discord` for Discord). Enable it only for trusted users:
+[Freehand runs as your OS user](#safety).
+
+## Make Freehand the default coding workflow
+
+Append the block below **once** to the agent's `SOUL.md`. Keep its existing
+identity and other instructions. With the standard Hermes layout, edit:
+
+| Agent | Operating instructions |
+| --- | --- |
+| Default | `~/.hermes/SOUL.md` |
+| Named profile, e.g. `coder` | `~/.hermes/profiles/coder/SOUL.md` |
+
+If you use a custom profile home, edit `SOUL.md` in that home. The
+[Freehand skill](skills/freehand/SKILL.md) explains the details; the rule below
+makes the choice explicit even when the agent doesn't discover the skill.
+
+```markdown
+## Coding workflow
+Use Freehand by default for implementation, including small fixes, scripts,
+refactors and tests, unless I request another approach. Keep investigation,
+planning, review and independent verification in Hermes.
+
+Before editing code or delegating implementation, load the freehand skill if
+available. Call freehand_run once with a trusted absolute workdir and a
+self-contained task: scope, constraints, acceptance criteria and tests. If the
+tool is deferred, use tool_describe and tool_call. Inherit my current model,
+provider and effort. Don't commit, push or deploy unless requested.
+
+Keep the returned job_id. While continue_follow is true, call freehand_follow
+with that same ID in this turn. Report meaningful changes, checks and blockers,
+not shell logs. In async mode, share the ID and end the turn. On completion,
+read freehand_result. Never relaunch to get progress. If the tool fails, check
+any existing job and explain the blocker before falling back.
+
+Inspect the diff and verify the requested behavior. Finish with a short Files
+and Checks report in chat, including safe file counts when available and any
+unverified work. Respect the original scope and approval requirements.
+```
+
+Start a **new conversation** in that profile (`/new` in chat). This is a default
+instruction, not a technical restriction on which tools the agent can call.
+
+## Verify a real handoff
+
+Create a disposable repository on the machine running Hermes:
+
+```bash
+repo=$(mktemp -d) && git -C "$repo" init -q &&
+  git -C "$repo" -c user.name=Demo -c user.email=demo@example.org commit -q --allow-empty -m baseline &&
+  printf 'In %s, create hello.py that prints hello. Run it with python3, verify the output, and leave it uncommitted.\n' "$repo"
+```
+
+Paste the printed request into the new conversation **without naming Freehand**.
+This tests whether the agent chooses it by default. A working handoff shows one
+`freehand_run` and a job ID, not just a successful file edit.
+
+- **Desktop:** expect `freehand_follow` only if the first window didn't finish.
+  Look for file and test updates, then the final report. The [Review card](#native-card-and-its-limits)
+  is temporary; its absence alone doesn't mean the job failed.
+- **Discord or other async hosts:** expect the ID first. If no notice arrives,
+  ask the same agent to check `freehand_status` and `freehand_result` for that ID.
+- **Only direct edits?** Check the active profile's `SOUL.md`, start a new session,
+  and confirm the toolset is enabled there. If `freehand_follow` is missing after
+  an upgrade, see [Activating a local change](#activating-a-local-change).
+
+In the original shell, `git -C "$repo" status --short` should show `?? hello.py`
+and `python3 "$repo/hello.py"` should print `hello`.
 
 ## Activating a local change
 
